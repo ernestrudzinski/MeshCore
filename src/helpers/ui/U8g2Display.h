@@ -17,9 +17,12 @@
 #endif
 
 class U8g2Display : public DisplayDriver {
-  // U8g2 constructor for SSD1306/SSD1315 72×40 panel — handles all
-  // GDDRAM column/page offsets, SETMULTIPLEX, SETDISPLAYOFFSET internally
+#ifdef SSD1309_RESET_PIN
+  // This panel maps the visible columns to controller addresses 0 through 127.
+  U8G2_SSD1309_128X64_NONAME0_F_HW_I2C _u8g2;
+#else
   U8G2_SSD1306_72X40_ER_F_HW_I2C _u8g2;
+#endif
   bool _isOn;
   uint8_t _drawColor;
 
@@ -39,14 +42,27 @@ class U8g2Display : public DisplayDriver {
 
 public:
   U8g2Display() : DisplayDriver(OLED_WIDTH, OLED_HEIGHT),
-      _u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE),
+#ifdef SSD1309_RESET_PIN
+      _u8g2(U8G2_R0, SSD1309_RESET_PIN),
+#else
+      _u8g2(U8G2_R0, U8X8_PIN_NONE),
+#endif
       _isOn(false), _drawColor(1), _fontAscent(5), _fontHeight(6) {}
 
   bool begin() {
     // Wire must already be initialised by board.begin() before this is called
+    _u8g2.setI2CAddress(DISPLAY_ADDRESS * 2);  // U8g2 uses 8-bit addresses
+#ifdef SSD1309_RESET_PIN
+    _u8g2.setBusClock(100000);
+#endif
     bool ok = _u8g2.begin();
+#ifdef SSD1309_RESET_PIN
+    Wire.beginTransmission(DISPLAY_ADDRESS);
+    Wire.write(uint8_t(0x00));
+    Wire.write(uint8_t(0xE3));  // SSD1309 NOP
+    ok = Wire.endTransmission() == 0 && ok;
+#endif
     if (ok) {
-      _u8g2.setI2CAddress(DISPLAY_ADDRESS * 2);  // U8g2 uses 8-bit address
       _u8g2.setFontPosTop();     // y coordinate = top of text, not baseline
       _u8g2.setFontMode(1);      // transparent background
       applyFont(1);              // default to compact font
@@ -106,7 +122,20 @@ public:
   }
 
   void drawXbm(int x, int y, const uint8_t* bits, int w, int h) override {
+#ifdef U8G2_BITMAP_MSB_FIRST
+    // The full-size MeshCore UI stores bitmaps with the left pixel in bit 7.
+    const int stride = (w + 7) / 8;
+    for (int row = 0; row < h; ++row) {
+      for (int col = 0; col < w; ++col) {
+        const uint8_t byte = pgm_read_byte(bits + row * stride + col / 8);
+        if (byte & (0x80 >> (col % 8))) {
+          _u8g2.drawPixel(x + col, y + row);
+        }
+      }
+    }
+#else
     _u8g2.drawXBM(x, y, w, h, bits);
+#endif
   }
 
   uint16_t getTextWidth(const char* str) override {
