@@ -62,6 +62,15 @@ public:
     nextId = 1;
   }
 
+  void removeAt(size_t index) {
+    if (index >= used) return;
+    if (at(index).unread) --unread;
+    for (size_t i = index; i + 1 < used; ++i) {
+      entries[slot(i)] = at(i + 1);
+    }
+    --used;
+  }
+
   size_t count() const { return used; }
   size_t unreadCount() const { return unread; }
 

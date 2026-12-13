@@ -42,6 +42,11 @@ public:
   size_t unreadCount() const { return inbox.unreadCount(); }
   void showList() { view = View::List; }
 
+  void showClearConfirmation() {
+    rememberClearTarget();
+    view = clearCount ? View::ConfirmClear : View::List;
+  }
+
   void poll() override {
     if (delivery == Delivery::Waiting && uint32_t(millis() - replySentAt) >= replyTimeout) {
       delivery = Delivery::TimedOut;
@@ -61,6 +66,9 @@ public:
     switch (view) {
       case View::List: renderList(display); break;
       case View::Message: renderMessage(display); break;
+      case View::Actions: renderActions(display); break;
+      case View::ConfirmRemove:
+      case View::ConfirmClear: renderDeletionConfirmation(display); break;
       case View::Replies: renderReplies(display); break;
       case View::ConfirmReply: renderReplyConfirmation(display); break;
       case View::ReplyResult: renderReplyResult(display); break;
@@ -74,6 +82,10 @@ public:
     if (view == View::Replies || view == View::ConfirmReply || view == View::ReplyResult) {
       return handleReplyInput(key, backwards);
     }
+    if (view == View::Actions) return handleActionInput(key, backwards);
+    if (view == View::ConfirmRemove || view == View::ConfirmClear) {
+      return handleDeletionInput(key, backwards);
+    }
     if (view == View::Message) {
       if (backwards) {
         if (page > 0) --page;
@@ -84,14 +96,9 @@ public:
         if (page + 1 < pages) ++page;
         return true;
       }
-      if (key == KEY_ENTER && opened.canReply) {
-        poll();
-        if (delivery == Delivery::Waiting) {
-          task->showAlert("Czekam na ACK", 1000);
-        } else {
-          replyIndex = 0;
-          view = View::Replies;
-        }
+      if (key == KEY_ENTER) {
+        deleteActionSelected = !opened.canReply;
+        view = View::Actions;
         return true;
       }
       return false;
@@ -127,7 +134,7 @@ private:
   size_t firstVisible = 0;
   size_t page = 0;
   size_t pages = 1;
-  enum class View { List, Message, Replies, ConfirmReply, ReplyResult };
+  enum class View { List, Message, Actions, ConfirmRemove, ConfirmClear, Replies, ConfirmReply, ReplyResult };
   enum class Delivery { Failed, MissingContact, Waiting, Confirmed, TimedOut };
   View view = View::List;
   Delivery delivery = Delivery::Failed;
@@ -136,6 +143,9 @@ private:
   uint32_t expectedAck = 0;
   uint32_t replySentAt = 0;
   uint32_t replyTimeout = 0;
+  bool deleteActionSelected = false;
+  size_t clearCount = 0;
+  uint32_t clearNewestId = 0;
 
   Adafruit_LittleFS* historyFS = nullptr;
   bool historyDirty = false;
@@ -152,14 +162,15 @@ private:
     historyDelay = 10000;
   }
 
-  bool saveHistory() {
+  bool saveHistory(size_t skipIndex = 0, size_t skipCount = 0) {
+    if (!historyFS) return false;
     using namespace Adafruit_LittleFS_Namespace;
     const char* temp = temporaryHistoryPath();
     if (historyFS->exists(temp) && !historyFS->remove(temp)) return false;
     {
       auto file = historyFS->open(temp, FILE_O_WRITE);
       if (!file) return false;
-      const bool written = pager_history::write(file, inbox);
+      const bool written = pager_history::write(file, inbox, skipIndex, skipCount);
       file.close();
       if (!written) return false;
     }
@@ -173,6 +184,76 @@ private:
       if (!valid) return false;
     }
     return historyFS->rename(temp, historyPath());
+  }
+
+  void rememberClearTarget() {
+    clearCount = inbox.count();
+    clearNewestId = clearCount ? inbox.at(0).id : 0;
+  }
+
+  bool handleActionInput(uint8_t key, bool backwards) {
+    if (backwards) {
+      if (opened.canReply && deleteActionSelected) deleteActionSelected = false;
+      else view = View::Message;
+    } else if (key == KEY_NEXT) {
+      if (opened.canReply) deleteActionSelected = !deleteActionSelected;
+    } else if (key == KEY_ENTER) {
+      if (deleteActionSelected) {
+        view = View::ConfirmRemove;
+      } else {
+        poll();
+        if (delivery == Delivery::Waiting) {
+          task->showAlert("Czekam na ACK", 1000);
+        } else {
+          replyIndex = 0;
+          view = View::Replies;
+        }
+      }
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  bool handleDeletionInput(uint8_t key, bool backwards) {
+    const bool clearAll = view == View::ConfirmClear;
+    if (backwards) {
+      if (clearAll) task->gotoHomeScreen();
+      else view = View::Actions;
+      return true;
+    }
+    if (key != KEY_ENTER) return false;
+
+    const size_t count = inbox.count();
+    const size_t index = clearAll ? 0 : inbox.find(opened.id);
+    if (index == count) {
+      task->showAlert("Brak wpisu", 1000);
+      showList();
+      return true;
+    }
+    if (clearAll && (count != clearCount || inbox.at(0).id != clearNewestId)) {
+      rememberClearTarget();
+      task->showAlert("Lista sie zmienila", 1000);
+      return true;
+    }
+    // Commit the new snapshot before changing the visible inbox.
+    if (!saveHistory(index, clearAll ? count : 1)) {
+      task->showAlert("Blad zapisu", 1000);
+      return true;
+    }
+    historyDirty = false;
+    if (clearAll) {
+      inbox.clear();
+      selectedId = 0;
+    } else {
+      inbox.removeAt(index);
+      const size_t countAfter = inbox.count();
+      selectedId = countAfter ? inbox.at(index < countAfter ? index : countAfter - 1).id : 0;
+    }
+    firstVisible = 0;
+    opened = {};
+    showList();
+    return true;
   }
 
   void formatAge(const PagerInbox::Entry& entry, char* age, size_t size) {
@@ -222,7 +303,7 @@ private:
       case View::Replies:
         if (backwards) {
           if (replyIndex > 0) --replyIndex;
-          else view = View::Message;
+          else view = View::Actions;
         } else if (key == KEY_NEXT) {
           replyIndex = (replyIndex + 1) % replyCount;
         } else if (key == KEY_ENTER) {
@@ -284,28 +365,53 @@ private:
     display.drawTextRightAlign(display.width() - 1, 57, right);
   }
 
-  static void drawReplyHeader(U8g2Display& display, const char* title) {
+  static void drawPanelHeader(U8g2Display& display, const char* title) {
     display.setColor(UIColor::primary_txt);
     display.drawPagerText(1, 0, title);
     display.fillRect(0, 12, display.width(), 1);
   }
 
+  static void drawActionRow(U8g2Display& display, int y, const char* text, bool selected) {
+    display.setColor(UIColor::primary_txt);
+    if (selected) {
+      display.fillRect(0, y, display.width(), 12);
+      display.setColor(UIColor::window_bkg);
+    }
+    display.drawPagerText(2, y + 1, text);
+  }
+
+  void renderActions(U8g2Display& display) {
+    drawPanelHeader(display, "Akcje");
+    if (opened.canReply) drawActionRow(display, 14, "Odpowiedz", !deleteActionSelected);
+    drawActionRow(display, opened.canReply ? 27 : 14, "Usuń wiadomość", deleteActionSelected);
+    drawFooter(display, "Wstecz", opened.canReply ? "Dalej / OK" : "Przytrzymaj OK");
+  }
+
+  void renderDeletionConfirmation(U8g2Display& display) {
+    if (view == View::ConfirmClear) {
+      drawPanelHeader(display, "Wyczyść skrzynkę");
+      char question[32];
+      snprintf(question, sizeof(question), clearCount == 1 ? "Usunąć %u wiadomość?" : "Usunąć %u wiadomości?",
+               unsigned(clearCount));
+      display.drawPagerText(1, 25, question);
+    } else {
+      drawPanelHeader(display, "Usuń wiadomość");
+      display.drawPagerText(1, 18, "Usunąć tę wiadomość?");
+      drawName(display, opened, 1, 34, display.width() - 2);
+    }
+    drawFooter(display, "Anuluj", "Przytrzymaj OK");
+  }
+
   void renderReplies(U8g2Display& display) {
-    drawReplyHeader(display, "Szybka odpowiedź");
+    drawPanelHeader(display, "Szybka odpowiedź");
     for (size_t i = 0; i < replyCount; ++i) {
-      const int y = 14 + 13 * int(i);
-      if (i == replyIndex) {
-        display.setColor(UIColor::primary_txt);
-        display.fillRect(0, y, display.width(), 12);
-      }
-      display.setColor(i == replyIndex ? UIColor::window_bkg : UIColor::primary_txt);
-      display.drawPagerText(2, y + 1, replyText(i));
+      drawActionRow(display, 14 + 13 * int(i), replyText(i), i == replyIndex);
     }
     drawFooter(display, "Wstecz", "Dalej / OK");
   }
 
   void renderReplyConfirmation(U8g2Display& display) {
-    drawReplyHeader(display, "Wyślij odpowiedź");
+    drawPanelHeader(display, "Wyślij odpowiedź");
     const auto* contact = findReplyContact();
     if (contact) {
       char prefix[9];
@@ -321,7 +427,7 @@ private:
   }
 
   void renderReplyResult(U8g2Display& display) {
-    drawReplyHeader(display, "Odpowiedź");
+    drawPanelHeader(display, "Odpowiedź");
     const char* status = "";
     switch (delivery) {
       case Delivery::Failed: status = "Błąd wysyłki"; break;
@@ -402,9 +508,6 @@ private:
     drawName(display, opened, 1, 0, positionX - 4);
     display.drawPagerText(positionX, 0, position);
     display.fillRect(0, 12, display.width(), 1);
-    const bool morePages = page + 1 < pages;
-    const char* action = opened.canReply ? (morePages ? "Dalej / Odp." : "Odpowiedz")
-                                        : (morePages ? "Dalej" : "");
-    drawFooter(display, page == 0 ? "Lista" : "Wstecz", action);
+    drawFooter(display, page == 0 ? "Lista" : "Wstecz", page + 1 < pages ? "Dalej / Akcje" : "Akcje");
   }
 };

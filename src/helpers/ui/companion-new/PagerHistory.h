@@ -84,17 +84,20 @@ bool decode(File& file, PagerInbox* inbox) {
 constexpr size_t MaxFileSize = sizeof(detail::magic) + 1 + PagerInbox::Capacity * sizeof(detail::Record) + 4;
 
 template<class File>
-bool write(File& file, const PagerInbox& inbox) {
+bool write(File& file, const PagerInbox& inbox, size_t skipIndex = 0, size_t skipCount = 0) {
   using namespace detail;
+  if (skipIndex > inbox.count() || skipCount > inbox.count() - skipIndex) return false;
   uint32_t checksum = initialChecksum;
   uint8_t header[sizeof(magic) + 1];
   memcpy(header, magic, sizeof(magic));
-  header[sizeof(magic)] = uint8_t(inbox.count());
+  header[sizeof(magic)] = uint8_t(inbox.count() - skipCount);
   if (!writePart(file, header, sizeof(header), checksum)) return false;
 
   // Serialize oldest first so restoring the file naturally rebuilds the ring.
   for (size_t i = inbox.count(); i > 0; --i) {
-    const auto& entry = inbox.at(i - 1);
+    const size_t index = i - 1;
+    if (index >= skipIndex && index < skipIndex + skipCount) continue;
+    const auto& entry = inbox.at(index);
     Record record{};
     if (entry.channel) record.flags |= channelFlag;
     if (entry.unread) record.flags |= unreadFlag;

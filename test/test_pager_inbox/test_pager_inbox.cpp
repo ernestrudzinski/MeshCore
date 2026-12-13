@@ -58,6 +58,30 @@ TEST(PagerInbox, CopiesThePrivateRecipientAndClearsItWhenTheSlotIsReused) {
   EXPECT_EQ(opened.recipientKey[PUB_KEY_SIZE - 1], 0x7d);
 }
 
+TEST(PagerInbox, RemovesOnlyTheSelectedEntryFromAWrappedRing) {
+  PagerInbox inbox;
+  for (size_t i = 0; i <= PagerInbox::Capacity; ++i) {
+    inbox.add("Ola", "Test", false, i);
+  }
+  const auto newest = inbox.at(0).id;
+  const auto afterRemoved = inbox.at(4).id;
+  const auto oldest = inbox.at(inbox.count() - 1).id;
+  inbox.markRead(3);
+  inbox.removeAt(3);
+  EXPECT_EQ(inbox.count(), PagerInbox::Capacity - 1);
+  EXPECT_EQ(inbox.unreadCount(), inbox.count());
+  EXPECT_EQ(inbox.at(0).id, newest);
+  EXPECT_EQ(inbox.at(3).id, afterRemoved);
+  inbox.add("Ola", "Nowa", false, 50);
+  EXPECT_EQ(inbox.count(), PagerInbox::Capacity);
+  EXPECT_EQ(inbox.at(inbox.count() - 1).id, oldest);
+  inbox.removeAt(0);
+  inbox.removeAt(inbox.count() - 1);
+  EXPECT_EQ(inbox.at(0).id, newest);
+  EXPECT_EQ(inbox.unreadCount(), inbox.count());
+  EXPECT_EQ(inbox.find(oldest), inbox.count());
+}
+
 namespace {
 
 struct HistoryFile {
@@ -120,6 +144,35 @@ TEST(PagerHistory, RestoresTheLast32EntriesWithReadFlagsAndReplyKeys) {
   EXPECT_NE(restored.at(0).id, before);
   EXPECT_EQ(restored.find(before), 1u);
   EXPECT_FALSE(restored.at(0).restored);
+}
+
+TEST(PagerHistory, PersistsSingleAndFullDeletionWithoutChangingTheLiveInbox) {
+  PagerInbox inbox;
+  inbox.add("Public", "Najstarsza", true, 1);
+  inbox.add("Oscar Base", "Wybrana", false, 2);
+  inbox.add("Public", "Najnowsza", true, 3);
+  inbox.markRead(2);
+
+  HistoryFile file;
+  ASSERT_TRUE(pager_history::write(file, inbox, 1, 1));
+  PagerInbox restored;
+  ASSERT_TRUE(pager_history::restore(file, restored));
+  ASSERT_EQ(restored.count(), 2u);
+  EXPECT_STREQ(restored.at(0).text, "Najnowsza");
+  EXPECT_STREQ(restored.at(1).text, "Najstarsza");
+  EXPECT_EQ(restored.unreadCount(), 1u);
+  EXPECT_EQ(inbox.count(), 3u);
+
+  HistoryFile empty;
+  ASSERT_TRUE(pager_history::write(empty, inbox, 0, inbox.count()));
+  ASSERT_TRUE(pager_history::restore(empty, restored));
+  EXPECT_EQ(restored.count(), 0u);
+  EXPECT_EQ(restored.unreadCount(), 0u);
+  EXPECT_EQ(inbox.count(), 3u);
+
+  HistoryFile invalid;
+  EXPECT_FALSE(pager_history::write(invalid, inbox, inbox.count(), 1));
+  EXPECT_EQ(invalid.size(), 0u);
 }
 
 TEST(PagerHistory, RejectsPartialOrCorruptSnapshotsWithoutKeepingAnyEntries) {

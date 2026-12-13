@@ -117,6 +117,7 @@ public:
 #if UI_PAGER
   void loadPagerHistory(Adafruit_LittleFS* filesystem);
   void openPagerInbox();
+  void openPagerClearConfirmation();
   int getPagerUnreadCount() const;
 #endif
   void showAlert(const char* text, int duration_millis);

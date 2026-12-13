@@ -134,6 +134,7 @@ class HomeScreen : public UIScreen {
 #if UI_PAGER
     MENU,
     MESSAGES,
+    CLEAR_INBOX,
     CONTACTS,
     DISPLAY_SETTINGS,
     RADIO,
@@ -204,6 +205,7 @@ class HomeScreen : public UIScreen {
 #ifndef UI_NO_HIBERNATE
     { SHUTDOWN, "Uśpij" },
 #endif
+    { CLEAR_INBOX, "Wyczyść skrzynkę" },
   };
   static constexpr int listRows = 3;
   static constexpr int menuSize = sizeof(menuItems) / sizeof(menuItems[0]);
@@ -357,6 +359,8 @@ class HomeScreen : public UIScreen {
         const HomePage target = menuItems[menuIndex].page;
         if (target == MESSAGES) {
           _task->openPagerInbox();
+        } else if (target == CLEAR_INBOX) {
+          _task->openPagerClearConfirmation();
         } else {
           _page = target;
           if (target == CONTACTS) {
@@ -1302,6 +1306,11 @@ void UITask::onACKRecv(uint32_t ack_crc) {
 
 void UITask::openPagerInbox() {
   static_cast<PagerInboxScreen*>(msg_preview)->showList();
+  setCurrScreen(msg_preview);
+}
+
+void UITask::openPagerClearConfirmation() {
+  static_cast<PagerInboxScreen*>(msg_preview)->showClearConfirmation();
   setCurrScreen(msg_preview);
 }
 
