@@ -132,7 +132,10 @@ class HomeScreen : public UIScreen {
   enum HomePage {
     FIRST,
 #if UI_PAGER
+    MENU,
     MESSAGES,
+    CONTACTS,
+    DISPLAY_SETTINGS,
     RADIO,
     RECENT,
 #else
@@ -171,6 +174,228 @@ class HomeScreen : public UIScreen {
   uint32_t disc_node_req_tag = 0;
   uint32_t disc_nodes_count = 0;
   uint32_t discovery_req_time = 0;
+#endif
+
+#if UI_PAGER
+  struct MenuItem {
+    HomePage page;
+    const char* label;
+  };
+
+  static constexpr MenuItem menuItems[] = {
+    { MESSAGES, "Wiadomości" },
+    { CONTACTS, "Kontakty" },
+    { RADIO, "Radio" },
+    { RECENT, "Ostatnie ogłoszenia" },
+    { DISPLAY_SETTINGS, "Ekran" },
+#ifdef BLE_PIN_CODE
+    { BLUETOOTH, "Bluetooth" },
+#endif
+    { ADVERT, "Ogłoś węzeł" },
+#if ENV_INCLUDE_GPS == 1
+    { GPS, "GPS" },
+#endif
+#if UI_SENSORS_PAGE == 1
+    { SENSORS, "Czujniki" },
+#endif
+#if UI_DISCOVER_SCREEN
+    { DISCOVERY, "Szukaj repeaterów" },
+#endif
+#ifndef UI_NO_HIBERNATE
+    { SHUTDOWN, "Uśpij" },
+#endif
+  };
+  static constexpr int listRows = 3;
+  static constexpr int menuSize = sizeof(menuItems) / sizeof(menuItems[0]);
+  int menuIndex = 0;
+  int contactIndex = 0;
+  int settingIndex = 0;
+  uint8_t contactKey[PUB_KEY_SIZE]{};
+  bool contactDetails = false;
+
+  bool readContact(int index, ContactInfo& contact) {
+    auto* mesh = _task->getMesh();
+    const int first = mesh->getTotalContactSlots() - mesh->getNumContacts();
+    return mesh->getContactByIdx(first + index, contact);
+  }
+
+  void drawPagerLabel(U8g2Display& display, int x, int y, const char* label) {
+    char clean[40];
+    auto glyphWidth = [&display](uint32_t glyph) { return display.pagerGlyphWidth(glyph); };
+    pager_text::sanitize(label, clean, sizeof(clean), glyphWidth);
+    const int available = display.width() - x - 1;
+    const size_t fit = pager_text::fitPrefix(clean, available, glyphWidth);
+    if (clean[fit]) {
+      const size_t ellipsis = pager_text::fitPrefix(clean, available - 3 * glyphWidth('.'), glyphWidth);
+      strcpy(clean + ellipsis, "...");
+    }
+    display.drawPagerText(x, y, clean);
+  }
+
+  void drawPagerRow(U8g2Display& display, int row, const char* label, bool selected) {
+    const int y = 14 + row * 13;
+    display.setColor(UIColor::primary_txt);
+    if (selected) {
+      display.fillRect(0, y, display.width(), 12);
+      display.setColor(UIColor::window_bkg);
+    }
+    drawPagerLabel(display, 2, y + 1, label);
+  }
+
+  void drawPagerFooter(DisplayDriver& display, const char* left, const char* right) {
+    display.setColor(UIColor::primary_txt);
+    display.setTextSize(1);
+    display.drawTextLeftAlign(1, 57, left);
+    display.drawTextRightAlign(display.width() - 1, 57, right);
+  }
+
+  void renderPagerPanel(U8g2Display& display) {
+    auto* mesh = _task->getMesh();
+    const char* title = _page == MENU ? "Menu" : _page == CONTACTS ? "Kontakty" : "Ekran";
+    display.setColor(UIColor::primary_txt);
+    display.setPagerTextFont();
+    display.drawPagerText(1, 0, title);
+    display.fillRect(0, 12, display.width(), 1);
+    const char* action = "Dalej / OK";
+
+    if (_page == MENU) {
+      const int first = menuIndex / listRows * listRows;
+      for (int row = 0; row < listRows && first + row < menuSize; ++row) {
+        const int index = first + row;
+        drawPagerRow(display, row, menuItems[index].label, index == menuIndex);
+      }
+    } else if (_page == DISPLAY_SETTINGS) {
+      char delayLabel[32];
+      const unsigned long seconds = _node_prefs->ui_auto_off_delay;
+      if (seconds) snprintf(delayLabel, sizeof(delayLabel), "Wygaszanie: %lu s", seconds);
+      else strcpy(delayLabel, "Wygaszanie: wył.");
+      drawPagerRow(display, 0, _node_prefs->ui_show_clock ? "Zegar: wł." : "Zegar: wył.", settingIndex == 0);
+      drawPagerRow(display, 1, delayLabel, settingIndex == 1);
+      display.setColor(UIColor::primary_txt);
+      display.drawPagerText(2, 41, "Wygasza na baterii");
+    } else if (contactDetails) {
+      const auto* contact = mesh->lookupContactByPubKey(contactKey, sizeof(contactKey));
+      if (contact) {
+        char prefix[9];
+        mesh::Utils::toHex(prefix, contact->id.pub_key, 4);
+        drawPagerLabel(display, 1, 18, contact->name);
+        display.drawPagerText(1, 34, "Klucz:");
+        display.drawPagerText(52, 34, prefix);
+      } else {
+        display.drawPagerText(1, 25, "Kontakt usunięty");
+      }
+      action = "";
+    } else {
+      const int count = mesh->getNumContacts();
+      if (count == 0) {
+        display.drawPagerText(1, 25, "Brak kontaktów");
+        action = "";
+      } else {
+        if (contactIndex >= count) contactIndex = count - 1;
+        const int first = contactIndex / listRows * listRows;
+        ContactInfo contact;
+        for (int row = 0; row < listRows && first + row < count; ++row) {
+          const int index = first + row;
+          if (readContact(index, contact)) {
+            drawPagerRow(display, row, contact.name[0] ? contact.name : "Bez nazwy", index == contactIndex);
+          }
+        }
+        char position[18];
+        snprintf(position, sizeof(position), "%d/%d", contactIndex + 1, count);
+        display.setColor(UIColor::primary_txt);
+        display.drawPagerText(display.width() - int(strlen(position)) * display.pagerGlyphWidth('0'), 0, position);
+      }
+    }
+    drawPagerFooter(display, "Wstecz", action);
+  }
+
+  void togglePagerDisplaySetting() {
+    if (settingIndex == 0) {
+      _node_prefs->ui_show_clock = !_node_prefs->ui_show_clock;
+    } else {
+      switch (_node_prefs->ui_auto_off_delay) {
+        case 0:  _node_prefs->ui_auto_off_delay = 15; break;
+        case 15: _node_prefs->ui_auto_off_delay = 30; break;
+        case 30: _node_prefs->ui_auto_off_delay = 60; break;
+        case 60: _node_prefs->ui_auto_off_delay = 0; break;
+        default: _node_prefs->ui_auto_off_delay = 15; break;
+      }
+    }
+    _task->getMesh()->savePrefs();
+  }
+
+  static bool handlePagerListKey(uint8_t key, int& index, int count) {
+    if (key == KEY_NEXT || key == KEY_RIGHT) {
+      if (count > 0) index = (index + 1) % count;
+      return true;
+    }
+    if ((key == KEY_LEFT || key == KEY_PREV) && index > 0) {
+      --index;
+      return true;
+    }
+    return false;
+  }
+
+  bool handlePagerNavigation(uint8_t key) {
+    const bool back = key == KEY_LEFT || key == KEY_PREV;
+    if (_page == FIRST) {
+      if (key == KEY_NEXT || key == KEY_RIGHT) {
+        _task->openPagerInbox();
+        return true;
+      }
+      if (back || key == KEY_ENTER) {
+        _page = MENU;
+        return true;
+      }
+    } else if (_page == MENU) {
+      if (handlePagerListKey(key, menuIndex, menuSize)) return true;
+      if (back) {
+        showStatus();
+        return true;
+      }
+      if (key == KEY_ENTER) {
+        const HomePage target = menuItems[menuIndex].page;
+        if (target == MESSAGES) {
+          _task->openPagerInbox();
+        } else {
+          _page = target;
+          if (target == CONTACTS) {
+            contactIndex = 0;
+            contactDetails = false;
+          }
+          if (target == DISPLAY_SETTINGS) settingIndex = 0;
+        }
+        return true;
+      }
+    } else if (_page == CONTACTS) {
+      if (contactDetails) {
+        if (back) contactDetails = false;
+        return true;
+      }
+      const int count = _task->getMesh()->getNumContacts();
+      if (contactIndex >= count) contactIndex = count > 0 ? count - 1 : 0;
+      if (handlePagerListKey(key, contactIndex, count)) return true;
+      if (key == KEY_ENTER) {
+        ContactInfo contact;
+        if (readContact(contactIndex, contact)) {
+          memcpy(contactKey, contact.id.pub_key, sizeof(contactKey));
+          contactDetails = true;
+        }
+        return true;
+      }
+    } else if (_page == DISPLAY_SETTINGS) {
+      if (handlePagerListKey(key, settingIndex, 2)) return true;
+      if (key == KEY_ENTER) {
+        togglePagerDisplaySetting();
+        return true;
+      }
+    }
+    if (back) {
+      _page = MENU;
+      return true;
+    }
+    return key == KEY_NEXT || key == KEY_RIGHT;
+  }
 #endif
 
   void renderBatteryIndicator(DisplayDriver& display, uint16_t batteryMilliVolts) {
@@ -273,7 +498,7 @@ public:
     recent_next_idx = 0;
   }
 
-#if defined(UI_PAGER_BACK_PIN)
+#if UI_PAGER || defined(UI_PAGER_BACK_PIN)
   void showStatus() { _page = HomePage::FIRST; }
 #endif
 
@@ -326,6 +551,12 @@ public:
   }
 
   int render(DisplayDriver& display) override {
+#if UI_PAGER
+    if (_page == MENU || _page == CONTACTS || _page == DISPLAY_SETTINGS) {
+      renderPagerPanel(static_cast<U8g2Display&>(display));
+      return 1000;
+    }
+#endif
     display.setColor(UIColor::title_bkg);
     display.fillRect(0, 0, display.width(), 12);
     char tmp[80];
@@ -340,13 +571,14 @@ public:
     // battery voltage
     renderBatteryIndicator(display, _task->getBattMilliVolts());
 
+    int y = 14;
+#if !UI_PAGER
     // curr page indicator
     if (UIColor::title_bkg == UIColor::window_bkg) {
       display.setColor(UIColor::title_txt);
     } else {
       display.setColor(UIColor::title_bkg);
     }
-    int y = 14;
     int x = display.width() / 2 - 5 * (HomePage::Count-1);
     for (uint8_t i = 0; i < HomePage::Count; i++, x += 10) {
       if (i == _page) {
@@ -355,7 +587,7 @@ public:
         display.fillRect(x, y, 2, 2);
       }
     }
-
+#endif
     if (_page == HomePage::FIRST) {
       static constexpr uint32_t MIN_VALID_RTC_EPOCH = 1735689600UL; // 2025-01-01 00:00:00 UTC
       uint32_t raw_now = _rtc->getCurrentTime();
@@ -404,15 +636,20 @@ public:
         display.drawTextCentered(display.width() / 2, 30, time_str);
         #endif
 
+#if UI_PAGER
+        constexpr int connectionY = 44;  // Leave space between the clock and the button labels.
+#else
+        constexpr int connectionY = 51;
+#endif
         if (_task->hasConnection()) {
           display.setColor(UIColor::warning_txt);
           display.setTextSize(1);
-          display.drawTextCentered(display.width() / 2, 51, "< Connected >");
+          display.drawTextCentered(display.width() / 2, connectionY, "< Connected >");
         } else if (_task->getBLEPin() != 0) { // BT pin
           display.setColor(UIColor::warning_txt);
           display.setTextSize(1);
           snprintf(tmp, sizeof(tmp), "Pin:%lu", (unsigned long)_task->getBLEPin());
-          display.drawTextCentered(display.width() / 2, 51, tmp);
+          display.drawTextCentered(display.width() / 2, connectionY, tmp);
         }
       } else {
         display.setColor(UIColor::primary_txt);
@@ -453,22 +690,15 @@ public:
             display.setTextSize(1);
             display.drawTextCentered(display.width() / 2, 110, tmp);
           } else {
+#if UI_PAGER
+            display.setTextSize(1);
+#else
             display.setTextSize(2);
+#endif
             display.drawTextCentered(display.width() / 2, 43, tmp);
           }
         }
       }
-#if UI_PAGER
-    } else if (_page == HomePage::MESSAGES) {
-      display.setColor(UIColor::primary_txt);
-      auto& oled = static_cast<U8g2Display&>(display);
-      oled.setPagerTextFont();
-      oled.drawPagerText(34, 24, "Wiadomości");
-      snprintf(tmp, sizeof(tmp), "Nowe %d / %d", _task->getPagerUnreadCount(), _task->getPagerMessageCount());
-      oled.drawPagerText(25, 38, tmp);
-      display.setTextSize(1);
-      display.drawTextRightAlign(display.width() - 1, 56, "Przytrzymaj OK");
-#endif
     } else if (_page == HomePage::RECENT) {
       display.setColor(UIColor::primary_txt);
       int y = 20;
@@ -734,10 +964,16 @@ public:
       }
 #endif
     }
+#if UI_PAGER
+    if (_page == FIRST) drawPagerFooter(display, "Menu", "Skrzynka");
+#endif
     return 5000;   // next render after 5000 ms
   }
 
   bool handleInput(char c) override {
+#if UI_PAGER
+    if (handlePagerNavigation(static_cast<uint8_t>(c))) return true;
+#else
     if (c == KEY_LEFT || c == KEY_PREV) {
       _page = (_page + HomePage::Count - 1) % HomePage::Count;
       return true;
@@ -752,11 +988,6 @@ public:
         _task->showAlert("Repeater disc", 800);
       }
 #endif
-      return true;
-    }
-#if UI_PAGER
-    if (c == KEY_ENTER && _page == HomePage::MESSAGES) {
-      _task->openPagerInbox();
       return true;
     }
 #endif
@@ -822,7 +1053,9 @@ public:
   }
 };
 
-#if !UI_PAGER
+#if UI_PAGER
+constexpr HomeScreen::MenuItem HomeScreen::menuItems[];
+#else
 #ifndef UI_MSG_PREVIEW_SIZE
   #define UI_MSG_PREVIEW_SIZE 78
 #endif
@@ -1060,10 +1293,6 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
 void UITask::openPagerInbox() {
   static_cast<PagerInboxScreen*>(msg_preview)->showList();
   setCurrScreen(msg_preview);
-}
-
-int UITask::getPagerMessageCount() const {
-  return static_cast<const PagerInboxScreen*>(msg_preview)->count();
 }
 
 int UITask::getPagerUnreadCount() const {
