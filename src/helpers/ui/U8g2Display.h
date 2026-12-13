@@ -113,6 +113,31 @@ public:
     _u8g2.drawStr(_cursorX, _cursorY, str);
   }
 
+#if UI_PAGER
+  void printWordWrap(const char* str, int max_width) override {
+    char line[129];
+    const int columns = min(int(sizeof(line)) - 1, max_width / max(1, int(getTextWidth("M"))));
+    if (columns <= 0) return;
+
+    const int lineHeight = _fontHeight + 2;
+    for (int y = _cursorY; *str && y + _fontHeight <= height(); y += lineHeight) {
+      while (*str == ' ') ++str;
+      int count = 0, lastSpace = 0;
+      while (str[count] && count < columns) {
+        if (str[count] == ' ') lastSpace = count;
+        ++count;
+      }
+      if (str[count] && str[count] != ' ' && lastSpace > 0) count = lastSpace;
+      for (int i = 0; i < count; ++i) {
+        line[i] = uint8_t(str[i]) < 0x80 ? str[i] : '?';
+      }
+      line[count] = 0;
+      _u8g2.drawStr(_cursorX, y, line);
+      str += count;
+    }
+  }
+#endif
+
   void fillRect(int x, int y, int w, int h) override {
     _u8g2.drawBox(x, y, w, h);
   }

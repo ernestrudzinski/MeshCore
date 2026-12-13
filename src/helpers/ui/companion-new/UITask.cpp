@@ -124,8 +124,14 @@ struct AdvertPath {
 class HomeScreen : public UIScreen {
   enum HomePage {
     FIRST,
+#if UI_PAGER
+    MESSAGES,
+    RADIO,
+    RECENT,
+#else
     RECENT,
     RADIO,
+#endif
 #ifdef BLE_PIN_CODE
     BLUETOOTH,
 #endif
@@ -436,6 +442,13 @@ public:
           }
         }
       }
+#if UI_PAGER
+    } else if (_page == HomePage::MESSAGES) {
+      display.setColor(UIColor::primary_txt);
+      snprintf(tmp, sizeof(tmp), "Messages: %d", _task->getPreviewCount());
+      display.drawTextCentered(display.width() / 2, 24, tmp);
+      display.drawTextCentered(display.width() / 2, 45, "Hold to open");
+#endif
     } else if (_page == HomePage::RECENT) {
       display.setColor(UIColor::primary_txt);
       int y = 20;
@@ -476,6 +489,19 @@ public:
       sprintf(tmp, "BW: %03.2f     CR: %d", _node_prefs->bw, _node_prefs->cr);
       display.print(tmp);
 
+#if UI_PAGER
+      const unsigned long received = radio_driver.getPacketsRecv();
+      display.setCursor(0, 42);
+      snprintf(tmp, sizeof(tmp), "RX: %lu", received);
+      display.print(tmp);
+      display.setCursor(0, 53);
+      if (received) {
+        snprintf(tmp, sizeof(tmp), "RSSI:%d SNR:%.1f", int(radio_driver.getLastRSSI()), radio_driver.getLastSNR());
+        display.print(tmp);
+      } else {
+        display.print("RSSI/SNR: --");
+      }
+#else
       // tx power,  noise floor
       display.setCursor(0, 42);
       sprintf(tmp, "TX: %ddBm", _node_prefs->tx_power_dbm);
@@ -483,6 +509,7 @@ public:
       display.setCursor(0, 53);
       sprintf(tmp, "Noise floor: %d", radio_driver.getNoiseFloor());
       display.print(tmp);
+#endif
 #ifdef BLE_PIN_CODE
     } else if (_page == HomePage::BLUETOOTH) {
       display.setColor(UIColor::corp_blue);
@@ -707,6 +734,12 @@ public:
 #endif
       return true;
     }
+#if UI_PAGER
+    if (c == KEY_ENTER && _page == HomePage::MESSAGES) {
+      _task->openMessagePreview();
+      return true;
+    }
+#endif
 #ifdef BLE_PIN_CODE
     if (c == KEY_ENTER && _page == HomePage::BLUETOOTH) {
       if (_task->isBluetoothEnabled()) {  // toggle Bluetooth on/off
@@ -786,11 +819,22 @@ class MsgPreviewScreen : public UIScreen {
   int num_unread;
   int head = MAX_UNREAD_MSGS - 1; // index of latest unread message
   MsgEntry unread[MAX_UNREAD_MSGS];
+#if UI_PAGER
+  int previewOffset = 0;
+#endif
 
 public:
   MsgPreviewScreen(UITask* task, mesh::RTCClock* rtc) : _task(task), _rtc(rtc) { num_unread = 0; }
 
+#if UI_PAGER
+  void showLatest() { previewOffset = 0; }
+  int count() const { return num_unread; }
+#endif
+
   void addPreview(uint8_t path_count, const char* from_name, const char* msg) {
+#if UI_PAGER
+    showLatest();
+#endif
     head = (head + 1) % MAX_UNREAD_MSGS;
     if (num_unread < MAX_UNREAD_MSGS) num_unread++;
 
@@ -809,10 +853,19 @@ public:
     display.setCursor(0, 0);
     display.setTextSize(1);
     display.setColor(UIColor::corp_blue);
+#if UI_PAGER
+    if (num_unread == 0) {
+      display.drawTextCentered(display.width() / 2, 25, "No messages yet");
+      display.drawTextCentered(display.width() / 2, 45, "Hold to go back");
+      return 1000;
+    }
+    snprintf(tmp, sizeof(tmp), "Msg %d/%d", previewOffset + 1, num_unread);
+    auto p = &unread[(head + MAX_UNREAD_MSGS - previewOffset) % MAX_UNREAD_MSGS];
+#else
     sprintf(tmp, "Unread: %d", num_unread);
-    display.print(tmp);
-
     auto p = &unread[head];
+#endif
+    display.print(tmp);
 
     int secs = _rtc->getCurrentTime() - p->timestamp;
     if (secs < 60) {
@@ -831,7 +884,11 @@ public:
     display.setColor(UIColor::secondary_txt);
     char filtered_origin[sizeof(p->origin)];
     display.translateUTF8ToBlocks(filtered_origin, p->origin, sizeof(filtered_origin));
+#if UI_PAGER
+    display.drawTextEllipsized(0, 14, display.width(), filtered_origin);
+#else
     display.print(filtered_origin);
+#endif
 
     display.setCursor(0, 25);
     display.setColor(UIColor::primary_txt);
@@ -843,6 +900,20 @@ public:
   }
 
   bool handleInput(char c) override {
+#if UI_PAGER
+    if (c == KEY_NEXT && previewOffset + 1 < num_unread) {
+      ++previewOffset;
+      return true;
+    }
+    if (c == KEY_PREV && previewOffset > 0) {
+      --previewOffset;
+      return true;
+    }
+    if (c == KEY_ENTER) {
+      _task->gotoHomeScreen();
+      return true;
+    }
+#else
     if (c == KEY_NEXT || c == KEY_RIGHT) {
       head = (head + MAX_UNREAD_MSGS - 1) % MAX_UNREAD_MSGS;
       num_unread--;
@@ -856,6 +927,7 @@ public:
       _task->gotoHomeScreen();
       return true;
     }
+#endif
     return false;
   }
 };
@@ -986,11 +1058,24 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
   }
 }
 
+#if UI_PAGER
+void UITask::openMessagePreview() {
+  static_cast<MsgPreviewScreen*>(msg_preview)->showLatest();
+  setCurrScreen(msg_preview);
+}
+
+int UITask::getPreviewCount() const {
+  return static_cast<const MsgPreviewScreen*>(msg_preview)->count();
+}
+#endif
+
 void UITask::onQueueSizeChanged(int msgcount) {
   _msgcount = msgcount;
+#if !UI_PAGER
   if (msgcount == 0) {
     gotoHomeScreen();
   }
+#endif
 }
 
 void UITask::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) {
@@ -1127,7 +1212,12 @@ void UITask::loop() {
   if (ev == BUTTON_EVENT_CLICK) {
     c = checkDisplayOn(KEY_NEXT);
   } else if (ev == BUTTON_EVENT_LONG_PRESS) {
+#if UI_PAGER
+    c = checkDisplayOn(KEY_ENTER);
+    if (curr == splash) c = handleLongPress(c);
+#else
     c = handleLongPress(KEY_ENTER);
+#endif
   } else if (ev == BUTTON_EVENT_DOUBLE_CLICK) {
     c = handleDoubleClick(KEY_PREV);
   } else if (ev == BUTTON_EVENT_TRIPLE_CLICK) {
