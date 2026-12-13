@@ -111,8 +111,9 @@ public:
 
   void gotoHomeScreen() { setCurrScreen(home); }
 #if UI_PAGER
-  void openMessagePreview();
-  int getPreviewCount() const;
+  void openPagerInbox();
+  int getPagerMessageCount() const;
+  int getPagerUnreadCount() const;
 #endif
   void showAlert(const char* text, int duration_millis);
   int  getMsgCount() const { return _msgcount; }

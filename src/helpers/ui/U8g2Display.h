@@ -31,6 +31,9 @@ class U8g2Display : public DisplayDriver {
   uint8_t _fontHeight;
 
   void applyFont(int sz) {
+#if UI_PAGER
+    _u8g2.setFontRefHeightText();
+#endif
     if (sz >= 2) {
       _u8g2.setFont(u8g2_font_6x10_mr); // slightly larger font for better readability. TODO: more font sizes?
     } else {
@@ -114,27 +117,17 @@ public:
   }
 
 #if UI_PAGER
-  void printWordWrap(const char* str, int max_width) override {
-    char line[129];
-    const int columns = min(int(sizeof(line)) - 1, max_width / max(1, int(getTextWidth("M"))));
-    if (columns <= 0) return;
+  void setPagerTextFont() {
+    _u8g2.setFontRefHeightExtendedText();
+    _u8g2.setFont(u8g2_font_6x12_te);
+  }
 
-    const int lineHeight = _fontHeight + 2;
-    for (int y = _cursorY; *str && y + _fontHeight <= height(); y += lineHeight) {
-      while (*str == ' ') ++str;
-      int count = 0, lastSpace = 0;
-      while (str[count] && count < columns) {
-        if (str[count] == ' ') lastSpace = count;
-        ++count;
-      }
-      if (str[count] && str[count] != ' ' && lastSpace > 0) count = lastSpace;
-      for (int i = 0; i < count; ++i) {
-        line[i] = uint8_t(str[i]) < 0x80 ? str[i] : '?';
-      }
-      line[count] = 0;
-      _u8g2.drawStr(_cursorX, y, line);
-      str += count;
-    }
+  int pagerGlyphWidth(uint32_t codepoint) {
+    return codepoint <= 0xFFFF ? u8g2_GetGlyphWidth(_u8g2.getU8g2(), uint16_t(codepoint)) : 0;
+  }
+
+  void drawPagerText(int x, int y, const char* text) {
+    _u8g2.drawUTF8(x, y, text);
   }
 #endif
 

@@ -37,3 +37,9 @@ After flashing, check that the boot logo appears and the Companion status screen
 Connect a normally open momentary switch between the XIAO NFC2 pad (P0.10) and GND. The firmware enables the input pull-up.
 
 Build with `pio run -e Xiao_nrf52_companion_radio_ble_ssd1309_pager -t create_uf2`. A short Back press selects the previous page or message. Hold Back for about one second to return to Status. A press while the display is off wakes it.
+
+### Oscar Pager enclosure layout
+
+Place both buttons along the bottom edge below the OLED. Put **Back** (P0.10/NFC2) on the left and **Next / OK** (K1 on D0) on the right. A short K1 press advances and a long K1 press selects the current item.
+
+For a future menu update, align the on-screen button hints with the two physical buttons along the bottom of the display.

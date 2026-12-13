@@ -1,6 +1,9 @@
 #include "UITask.h"
 #include <helpers/TxtDataHelpers.h>
 #include "target.h"
+#if UI_PAGER
+  #include "PagerInboxScreen.h"
+#endif
 #include <time.h>
 #include <RTClib.h>
 #ifdef ENABLE_WIFI_INTERFACE
@@ -359,6 +362,11 @@ public:
       bool rtc_valid = (raw_now >= MIN_VALID_RTC_EPOCH);
       const bool compact_screen = (display.height() < 120);
 
+#if UI_PAGER
+      const int messageCount = _task->getPagerUnreadCount();
+#else
+      const int messageCount = _task->getMsgCount();
+#endif
       char time_str[8] = "--:--";
       char date_str[12] = "";
       if (_node_prefs->ui_show_clock) {
@@ -379,7 +387,7 @@ public:
       if (_node_prefs->ui_show_clock && compact_screen) {
         display.setColor(UIColor::primary_txt);
         display.setTextSize(1);
-        snprintf(tmp, sizeof(tmp), "MSG:%d", _task->getMsgCount());
+        snprintf(tmp, sizeof(tmp), "MSG:%d", messageCount);
         display.drawTextLeftAlign(0, 19, tmp);
         display.setColor(UIColor::secondary_txt);
         display.drawTextRightAlign(display.width() - 1, 19, date_str);
@@ -411,12 +419,12 @@ public:
         #ifdef ENABLE_WIFI_INTERFACE
         // smaller unread message ui for wifi variants
         display.setTextSize(1);
-        sprintf(tmp, "Unread Msg: %d", _task->getMsgCount());
+        sprintf(tmp, "Unread Msg: %d", messageCount);
         display.drawTextCentered(display.width() / 2, 22, tmp);
         #else
         // larger unread message ui for non wifi variants
         display.setTextSize(2);
-        sprintf(tmp, "MSG: %d", _task->getMsgCount());
+        sprintf(tmp, "MSG: %d", messageCount);
         display.drawTextCentered(display.width() / 2, 22, tmp);
         #endif
         if (_node_prefs->ui_show_clock) {
@@ -453,9 +461,13 @@ public:
 #if UI_PAGER
     } else if (_page == HomePage::MESSAGES) {
       display.setColor(UIColor::primary_txt);
-      snprintf(tmp, sizeof(tmp), "Messages: %d", _task->getPreviewCount());
-      display.drawTextCentered(display.width() / 2, 24, tmp);
-      display.drawTextCentered(display.width() / 2, 45, "Hold to open");
+      auto& oled = static_cast<U8g2Display&>(display);
+      oled.setPagerTextFont();
+      oled.drawPagerText(34, 24, "Wiadomości");
+      snprintf(tmp, sizeof(tmp), "Nowe %d / %d", _task->getPagerUnreadCount(), _task->getPagerMessageCount());
+      oled.drawPagerText(25, 38, tmp);
+      display.setTextSize(1);
+      display.drawTextRightAlign(display.width() - 1, 56, "Przytrzymaj OK");
 #endif
     } else if (_page == HomePage::RECENT) {
       display.setColor(UIColor::primary_txt);
@@ -744,7 +756,7 @@ public:
     }
 #if UI_PAGER
     if (c == KEY_ENTER && _page == HomePage::MESSAGES) {
-      _task->openMessagePreview();
+      _task->openPagerInbox();
       return true;
     }
 #endif
@@ -810,6 +822,7 @@ public:
   }
 };
 
+#if !UI_PAGER
 #ifndef UI_MSG_PREVIEW_SIZE
   #define UI_MSG_PREVIEW_SIZE 78
 #endif
@@ -827,22 +840,11 @@ class MsgPreviewScreen : public UIScreen {
   int num_unread;
   int head = MAX_UNREAD_MSGS - 1; // index of latest unread message
   MsgEntry unread[MAX_UNREAD_MSGS];
-#if UI_PAGER
-  int previewOffset = 0;
-#endif
 
 public:
   MsgPreviewScreen(UITask* task, mesh::RTCClock* rtc) : _task(task), _rtc(rtc) { num_unread = 0; }
 
-#if UI_PAGER
-  void showLatest() { previewOffset = 0; }
-  int count() const { return num_unread; }
-#endif
-
   void addPreview(uint8_t path_count, const char* from_name, const char* msg) {
-#if UI_PAGER
-    showLatest();
-#endif
     head = (head + 1) % MAX_UNREAD_MSGS;
     if (num_unread < MAX_UNREAD_MSGS) num_unread++;
 
@@ -861,18 +863,8 @@ public:
     display.setCursor(0, 0);
     display.setTextSize(1);
     display.setColor(UIColor::corp_blue);
-#if UI_PAGER
-    if (num_unread == 0) {
-      display.drawTextCentered(display.width() / 2, 25, "No messages yet");
-      display.drawTextCentered(display.width() / 2, 45, "Hold to go back");
-      return 1000;
-    }
-    snprintf(tmp, sizeof(tmp), "Msg %d/%d", previewOffset + 1, num_unread);
-    auto p = &unread[(head + MAX_UNREAD_MSGS - previewOffset) % MAX_UNREAD_MSGS];
-#else
     sprintf(tmp, "Unread: %d", num_unread);
     auto p = &unread[head];
-#endif
     display.print(tmp);
 
     int secs = _rtc->getCurrentTime() - p->timestamp;
@@ -892,11 +884,7 @@ public:
     display.setColor(UIColor::secondary_txt);
     char filtered_origin[sizeof(p->origin)];
     display.translateUTF8ToBlocks(filtered_origin, p->origin, sizeof(filtered_origin));
-#if UI_PAGER
-    display.drawTextEllipsized(0, 14, display.width(), filtered_origin);
-#else
     display.print(filtered_origin);
-#endif
 
     display.setCursor(0, 25);
     display.setColor(UIColor::primary_txt);
@@ -908,26 +896,6 @@ public:
   }
 
   bool handleInput(char c) override {
-#if UI_PAGER
-    if (c == KEY_NEXT && previewOffset + 1 < num_unread) {
-      ++previewOffset;
-      return true;
-    }
-    if (c == KEY_PREV || c == KEY_LEFT) {
-      if (previewOffset > 0) {
-        --previewOffset;
-        return true;
-      }
-      if (c == KEY_LEFT) {
-        _task->gotoHomeScreen();
-        return true;
-      }
-    }
-    if (c == KEY_ENTER) {
-      _task->gotoHomeScreen();
-      return true;
-    }
-#else
     if (c == KEY_NEXT || c == KEY_RIGHT) {
       head = (head + MAX_UNREAD_MSGS - 1) % MAX_UNREAD_MSGS;
       num_unread--;
@@ -941,10 +909,10 @@ public:
       _task->gotoHomeScreen();
       return true;
     }
-#endif
     return false;
   }
 };
+#endif
 
 void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* node_prefs, MultiSerialInterface* serial,
                    BaseChatMesh* mesh, uint32_t ble_pin, const char* ver, const char* build_date)
@@ -992,7 +960,11 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 
   splash = new SplashScreen(this, ver, build_date);
   home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
+#if UI_PAGER
+  msg_preview = new PagerInboxScreen(this);
+#else
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
+#endif
   setCurrScreen(splash);
 }
 
@@ -1034,9 +1006,13 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
   // we only want to show text messages on display, not cli data
   if (!(txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_SIGNED_PLAIN)) return;
 
+#if UI_PAGER
+  static_cast<PagerInboxScreen*>(msg_preview)->addMessage(from.name, text, false);
+#else
   uint8_t path_count = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0xFF;
   ((MsgPreviewScreen *) msg_preview)->addPreview(path_count, from.name, text);
   setCurrScreen(msg_preview);
+#endif
 
   if (_display != NULL) {
     if (!_display->isOn() && !hasConnection()) {
@@ -1057,9 +1033,13 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
 }
 
 void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) {
+#if UI_PAGER
+  static_cast<PagerInboxScreen*>(msg_preview)->addMessage(channel_details.name, text, true);
+#else
   uint8_t path_count = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0xFF;
   ((MsgPreviewScreen *) msg_preview)->addPreview(path_count, channel_details.name, text);
   setCurrScreen(msg_preview);
+#endif
 
   if (_display != NULL) {
     if (!_display->isOn() && !hasConnection()) {
@@ -1077,13 +1057,17 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
 }
 
 #if UI_PAGER
-void UITask::openMessagePreview() {
-  static_cast<MsgPreviewScreen*>(msg_preview)->showLatest();
+void UITask::openPagerInbox() {
+  static_cast<PagerInboxScreen*>(msg_preview)->showList();
   setCurrScreen(msg_preview);
 }
 
-int UITask::getPreviewCount() const {
-  return static_cast<const MsgPreviewScreen*>(msg_preview)->count();
+int UITask::getPagerMessageCount() const {
+  return static_cast<const PagerInboxScreen*>(msg_preview)->count();
+}
+
+int UITask::getPagerUnreadCount() const {
+  return static_cast<const PagerInboxScreen*>(msg_preview)->unreadCount();
 }
 #endif
 
