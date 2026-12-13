@@ -35,6 +35,28 @@ TEST(PagerInbox, CountsUnreadAndOnlyEvictsTheOldestEntry) {
   EXPECT_FALSE(inbox.at(4).unread);
 }
 
+TEST(PagerInbox, CopiesThePrivateRecipientAndClearsItWhenTheSlotIsReused) {
+  PagerInbox inbox;
+  uint8_t recipient[PUB_KEY_SIZE]{};
+  recipient[0] = 0xb0;
+  recipient[PUB_KEY_SIZE - 1] = 0x7d;
+  inbox.add("Oscar Base", "Wiadomość prywatna", false, 1, recipient);
+
+  const auto opened = inbox.at(0);
+  recipient[0] = 0;
+  EXPECT_TRUE(opened.canReply);
+  EXPECT_EQ(opened.recipientKey[0], 0xb0);
+  EXPECT_EQ(opened.recipientKey[PUB_KEY_SIZE - 1], 0x7d);
+  EXPECT_EQ(inbox.at(0).recipientKey[0], 0xb0);
+
+  for (size_t i = 0; i < PagerInbox::Capacity; ++i) {
+    inbox.add("Public", "Wiadomość kanałowa", true, 2, recipient);
+  }
+  EXPECT_FALSE(inbox.at(0).canReply);
+  EXPECT_EQ(inbox.at(0).recipientKey[PUB_KEY_SIZE - 1], 0);
+  EXPECT_EQ(opened.recipientKey[PUB_KEY_SIZE - 1], 0x7d);
+}
+
 TEST(PagerText, KeepsPolishAndNormalizesLineBreaksAndFallbacks) {
   const auto fontWidth = [](uint32_t glyph) { return glyph <= 0x17C ? 6 : 0; };
   char out[64];

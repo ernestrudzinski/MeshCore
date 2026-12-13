@@ -8,26 +8,47 @@ class PagerInboxScreen : public UIScreen {
 public:
   explicit PagerInboxScreen(UITask* task) : task(task) {}
 
-  void addMessage(const char* sender, const char* text, bool channel) {
-    inbox.add(sender, text, channel, millis());
+  void addMessage(const char* sender, const char* text, bool channel, const uint8_t* recipientKey = nullptr) {
+    inbox.add(sender, text, channel, millis(), recipientKey);
   }
 
   size_t count() const { return inbox.count(); }
   size_t unreadCount() const { return inbox.unreadCount(); }
-  void showList() { reading = false; }
+  void showList() { view = View::List; }
+
+  void poll() override {
+    if (delivery == Delivery::Waiting && uint32_t(millis() - replySentAt) >= replyTimeout) {
+      delivery = Delivery::TimedOut;
+    }
+  }
+
+  bool receiveReplyAck(uint32_t ack) {
+    poll();
+    if (delivery != Delivery::Waiting || ack != expectedAck) return false;
+    delivery = Delivery::Confirmed;
+    return view == View::ReplyResult;
+  }
 
   int render(DisplayDriver& driver) override {
     auto& display = static_cast<U8g2Display&>(driver);
     display.setPagerTextFont();
-    if (reading) renderMessage(display);
-    else renderList(display);
+    switch (view) {
+      case View::List: renderList(display); break;
+      case View::Message: renderMessage(display); break;
+      case View::Replies: renderReplies(display); break;
+      case View::ConfirmReply: renderReplyConfirmation(display); break;
+      case View::ReplyResult: renderReplyResult(display); break;
+    }
     return 1000;
   }
 
   bool handleInput(char input) override {
     const uint8_t key = static_cast<uint8_t>(input);
     const bool backwards = key == KEY_LEFT || key == KEY_PREV;
-    if (reading) {
+    if (view == View::Replies || view == View::ConfirmReply || view == View::ReplyResult) {
+      return handleReplyInput(key, backwards);
+    }
+    if (view == View::Message) {
       if (backwards) {
         if (page > 0) --page;
         else showList();
@@ -35,6 +56,16 @@ public:
       }
       if (key == KEY_NEXT) {
         if (page + 1 < pages) ++page;
+        return true;
+      }
+      if (key == KEY_ENTER && opened.canReply) {
+        poll();
+        if (delivery == Delivery::Waiting) {
+          task->showAlert("Czekam na ACK", 1000);
+        } else {
+          replyIndex = 0;
+          view = View::Replies;
+        }
         return true;
       }
       return false;
@@ -56,7 +87,7 @@ public:
       opened = inbox.at(index);
       page = 0;
       pages = 1;
-      reading = true;
+      view = View::Message;
       return true;
     }
     return false;
@@ -70,7 +101,67 @@ private:
   size_t firstVisible = 0;
   size_t page = 0;
   size_t pages = 1;
-  bool reading = false;
+  enum class View { List, Message, Replies, ConfirmReply, ReplyResult };
+  enum class Delivery { Failed, MissingContact, Waiting, Confirmed, TimedOut };
+  View view = View::List;
+  Delivery delivery = Delivery::Failed;
+  static constexpr size_t replyCount = 3;
+  size_t replyIndex = 0;
+  uint32_t expectedAck = 0;
+  uint32_t replySentAt = 0;
+  uint32_t replyTimeout = 0;
+
+  static const char* replyText(size_t index) {
+    static const char* const replies[replyCount] = {"Odebrałem", "Dziękuję", "Oddzwonię"};
+    return replies[index];
+  }
+
+  const ContactInfo* findReplyContact() {
+    const auto* contact = task->getMesh()->lookupContactByPubKey(opened.recipientKey, sizeof(opened.recipientKey));
+    return contact && contact->type == ADV_TYPE_CHAT ? contact : nullptr;
+  }
+
+  void sendReply() {
+    auto* mesh = task->getMesh();
+    const auto* recipient = findReplyContact();
+    if (!recipient) {
+      delivery = Delivery::MissingContact;
+    } else {
+      const auto timestamp = mesh->getRTCClock()->getCurrentTimeUnique();
+      const int status = mesh->sendMessage(*recipient, timestamp, 0, replyText(replyIndex), expectedAck, replyTimeout);
+      delivery = status == MSG_SEND_FAILED ? Delivery::Failed : Delivery::Waiting;
+      replySentAt = millis();
+    }
+    view = View::ReplyResult;
+  }
+
+  bool handleReplyInput(uint8_t key, bool backwards) {
+    switch (view) {
+      case View::Replies:
+        if (backwards) {
+          if (replyIndex > 0) --replyIndex;
+          else view = View::Message;
+        } else if (key == KEY_NEXT) {
+          replyIndex = (replyIndex + 1) % replyCount;
+        } else if (key == KEY_ENTER) {
+          view = View::ConfirmReply;
+        } else {
+          return false;
+        }
+        return true;
+      case View::ConfirmReply:
+        if (backwards) view = View::Replies;
+        else if (key == KEY_ENTER) sendReply();
+        else return false;
+        return true;
+      case View::ReplyResult:
+        if (!backwards) return false;
+        view = View::Message;
+        return true;
+      default:
+        return false;
+    }
+  }
 
   size_t selectedIndex() {
     if (!inbox.count()) return 0;
@@ -88,9 +179,13 @@ private:
     const char* prefix = entry.channel && name[0] != '#' ? "#" : "";
     snprintf(text, sizeof(text), "%s%s", prefix, name);
 
-    char clean[sizeof(text) + 3];
+    drawFitText(display, text, x, y, width);
+  }
+
+  static void drawFitText(U8g2Display& display, const char* text, int x, int y, int width) {
+    char clean[40];
     auto glyphWidth = [&display](uint32_t glyph) { return display.pagerGlyphWidth(glyph); };
-    pager_text::sanitize(text, clean, sizeof(text), glyphWidth);
+    pager_text::sanitize(text, clean, sizeof(clean), glyphWidth);
     const size_t fit = pager_text::fitPrefix(clean, width, glyphWidth);
     if (clean[fit]) {
       const size_t ellipsis = pager_text::fitPrefix(clean, width - 3 * glyphWidth('.'), glyphWidth);
@@ -105,6 +200,56 @@ private:
     display.setTextSize(1);
     display.drawTextLeftAlign(1, 57, left);
     display.drawTextRightAlign(display.width() - 1, 57, right);
+  }
+
+  static void drawReplyHeader(U8g2Display& display, const char* title) {
+    display.setColor(UIColor::primary_txt);
+    display.drawPagerText(1, 0, title);
+    display.fillRect(0, 12, display.width(), 1);
+  }
+
+  void renderReplies(U8g2Display& display) {
+    drawReplyHeader(display, "Szybka odpowiedź");
+    for (size_t i = 0; i < replyCount; ++i) {
+      const int y = 14 + 13 * int(i);
+      if (i == replyIndex) {
+        display.setColor(UIColor::primary_txt);
+        display.fillRect(0, y, display.width(), 12);
+      }
+      display.setColor(i == replyIndex ? UIColor::window_bkg : UIColor::primary_txt);
+      display.drawPagerText(2, y + 1, replyText(i));
+    }
+    drawFooter(display, "Wstecz", "Dalej / OK");
+  }
+
+  void renderReplyConfirmation(U8g2Display& display) {
+    drawReplyHeader(display, "Wyślij odpowiedź");
+    const auto* contact = findReplyContact();
+    if (contact) {
+      char prefix[9];
+      mesh::Utils::toHex(prefix, contact->id.pub_key, 4);
+      display.drawPagerText(1, 15, "Do:");
+      drawFitText(display, contact->name, 26, 15, display.width() - 27);
+      display.drawPagerText(1, 28, replyText(replyIndex));
+      display.drawPagerText(1, 41, prefix);
+    } else {
+      display.drawPagerText(1, 24, "Brak kontaktu");
+    }
+    drawFooter(display, "Anuluj", contact ? "Przytrzymaj OK" : "");
+  }
+
+  void renderReplyResult(U8g2Display& display) {
+    drawReplyHeader(display, "Odpowiedź");
+    const char* status = "";
+    switch (delivery) {
+      case Delivery::Failed: status = "Błąd wysyłki"; break;
+      case Delivery::MissingContact: status = "Brak kontaktu"; break;
+      case Delivery::Waiting: status = "Czekam na ACK"; break;
+      case Delivery::Confirmed: status = "Dostarczono"; break;
+      case Delivery::TimedOut: status = "Brak ACK"; break;
+    }
+    display.drawPagerText(1, 23, status);
+    drawFooter(display, "Wstecz", "");
   }
 
   void renderList(U8g2Display& display) {
@@ -178,6 +323,9 @@ private:
     drawName(display, opened, 1, 0, positionX - 4);
     display.drawPagerText(positionX, 0, position);
     display.fillRect(0, 12, display.width(), 1);
-    drawFooter(display, page == 0 ? "Lista" : "Wstecz", page + 1 < pages ? "Dalej" : "");
+    const bool morePages = page + 1 < pages;
+    const char* action = opened.canReply ? (morePages ? "Dalej / Odp." : "Odpowiedz")
+                                        : (morePages ? "Dalej" : "");
+    drawFooter(display, page == 0 ? "Lista" : "Wstecz", action);
   }
 };

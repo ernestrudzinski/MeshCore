@@ -1240,7 +1240,8 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
   if (!(txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_SIGNED_PLAIN)) return;
 
 #if UI_PAGER
-  static_cast<PagerInboxScreen*>(msg_preview)->addMessage(from.name, text, false);
+  const uint8_t* recipientKey = from.type == ADV_TYPE_CHAT ? from.id.pub_key : nullptr;
+  static_cast<PagerInboxScreen*>(msg_preview)->addMessage(from.name, text, false, recipientKey);
 #else
   uint8_t path_count = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0xFF;
   ((MsgPreviewScreen *) msg_preview)->addPreview(path_count, from.name, text);
@@ -1290,6 +1291,11 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
 }
 
 #if UI_PAGER
+void UITask::onACKRecv(uint32_t ack_crc) {
+  auto* inbox = static_cast<PagerInboxScreen*>(msg_preview);
+  if (inbox->receiveReplyAck(ack_crc) && curr == inbox) _next_refresh = 100;
+}
+
 void UITask::openPagerInbox() {
   static_cast<PagerInboxScreen*>(msg_preview)->showList();
   setCurrScreen(msg_preview);

@@ -13,11 +13,14 @@ public:
     uint32_t receivedAt;
     bool channel;
     bool unread;
+    bool canReply;
+    uint8_t recipientKey[PUB_KEY_SIZE];
     char sender[33];
     char text[MAX_PACKET_PAYLOAD + 1];
   };
 
-  void add(const char* sender, const char* text, bool channel, uint32_t receivedAt) {
+  void add(const char* sender, const char* text, bool channel, uint32_t receivedAt,
+           const uint8_t* recipientKey = nullptr) {
     Entry& entry = entries[next];
     if (used == Capacity) {
       if (entry.unread) --unread;
@@ -30,6 +33,9 @@ public:
     entry.receivedAt = receivedAt;
     entry.channel = channel;
     entry.unread = true;
+    entry.canReply = !channel && recipientKey != nullptr;
+    if (entry.canReply) memcpy(entry.recipientKey, recipientKey, sizeof(entry.recipientKey));
+    else memset(entry.recipientKey, 0, sizeof(entry.recipientKey));
     const size_t nameLength = mesh::validUtf8PrefixLength(sender, sizeof(entry.sender) - 1);
     memcpy(entry.sender, sender, nameLength);
     entry.sender[nameLength] = '\0';
