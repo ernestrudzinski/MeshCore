@@ -164,7 +164,8 @@ void setup() {
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   InternalFS.begin();
   #if defined(QSPIFLASH)
-    if (!QSPIFlash.begin()) {
+    const bool qspiReady = QSPIFlash.begin();
+    if (!qspiReady) {
       // debug output might not be available at this point, might be too early. maybe should fall back to InternalFS here?
       MESH_DEBUG_PRINTLN("CustomLFS_QSPIFlash: failed to initialize");
     } else {
@@ -323,6 +324,9 @@ void setup() {
 
 #ifdef DISPLAY_CLASS
   ui_task.begin(disp, &sensors, the_mesh.getNodePrefs(), &interface_manager, &the_mesh, the_mesh.getBLEPin(), FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
+#if UI_PAGER && defined(QSPIFLASH)
+  if (qspiReady) ui_task.loadPagerHistory(store.getSecondaryFS());
+#endif
   the_mesh.setListener(&ui_task);
 #ifdef EINK_REFRESH_LOOP
   if (disp != NULL) disp->setBusyHook(loopDuringDisplayRefresh);

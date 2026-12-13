@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
-#include <helpers/ui/companion-new/PagerInbox.h>
+#include <helpers/ui/companion-new/PagerHistory.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,96 @@ TEST(PagerInbox, CopiesThePrivateRecipientAndClearsItWhenTheSlotIsReused) {
   EXPECT_FALSE(inbox.at(0).canReply);
   EXPECT_EQ(inbox.at(0).recipientKey[PUB_KEY_SIZE - 1], 0);
   EXPECT_EQ(opened.recipientKey[PUB_KEY_SIZE - 1], 0x7d);
+}
+
+namespace {
+
+struct HistoryFile {
+  std::vector<uint8_t> bytes;
+  size_t cursor = 0;
+  size_t writeLimit = pager_history::MaxFileSize;
+
+  size_t size() const { return bytes.size(); }
+
+  size_t write(const uint8_t* src, size_t count) {
+    count = std::min(count, writeLimit - bytes.size());
+    bytes.insert(bytes.end(), src, src + count);
+    return count;
+  }
+
+  int read(void* dest, size_t count) {
+    count = std::min(count, bytes.size() - cursor);
+    memcpy(dest, bytes.data() + cursor, count);
+    cursor += count;
+    return int(count);
+  }
+};
+
+}  // namespace
+
+TEST(PagerHistory, RestoresTheLast32EntriesWithReadFlagsAndReplyKeys) {
+  constexpr uint32_t epoch = 1800000000;
+  PagerInbox inbox;
+  uint8_t key[PUB_KEY_SIZE]{};
+  key[PUB_KEY_SIZE - 1] = 0x7d;
+  for (size_t i = 0; i <= PagerInbox::Capacity; ++i) {
+    const bool channel = (i % 2 == 0);
+    inbox.add(channel ? "Public" : "Oscar Base", "Zażółć gęślą jaźń", channel, 42,
+              channel ? nullptr : key, epoch + i);
+  }
+  inbox.markRead(1);
+
+  HistoryFile file;
+  ASSERT_TRUE(pager_history::write(file, inbox));
+  EXPECT_EQ(file.size(), pager_history::MaxFileSize);
+  ASSERT_TRUE(pager_history::validate(file));
+  file.cursor = 0;
+  PagerInbox restored;
+  ASSERT_TRUE(pager_history::restore(file, restored));
+  EXPECT_EQ(restored.count(), PagerInbox::Capacity);
+  EXPECT_EQ(restored.unreadCount(), PagerInbox::Capacity - 1);
+  EXPECT_EQ(restored.at(0).receivedEpoch, epoch + PagerInbox::Capacity);
+  EXPECT_EQ(restored.at(PagerInbox::Capacity - 1).receivedEpoch, epoch + 1);
+  EXPECT_TRUE(restored.at(0).restored);
+  EXPECT_TRUE(restored.at(0).channel);
+  EXPECT_FALSE(restored.at(0).canReply);
+  EXPECT_FALSE(restored.at(1).unread);
+  EXPECT_TRUE(restored.at(1).canReply);
+  EXPECT_EQ(restored.at(1).recipientKey[PUB_KEY_SIZE - 1], 0x7d);
+  EXPECT_STREQ(restored.at(1).sender, "Oscar Base");
+  EXPECT_STREQ(restored.at(1).text, "Zażółć gęślą jaźń");
+
+  const uint32_t before = restored.at(0).id;
+  restored.add("Public", "Po restarcie", true, 42);
+  EXPECT_NE(restored.at(0).id, before);
+  EXPECT_EQ(restored.find(before), 1u);
+  EXPECT_FALSE(restored.at(0).restored);
+}
+
+TEST(PagerHistory, RejectsPartialOrCorruptSnapshotsWithoutKeepingAnyEntries) {
+  PagerInbox inbox;
+  inbox.add("Ola", "Pierwsza", false, 1);
+  inbox.add("Ola", "Druga", false, 2);
+  HistoryFile good;
+  ASSERT_TRUE(pager_history::write(good, inbox));
+
+  HistoryFile partial;
+  partial.writeLimit = good.size() - 1;
+  EXPECT_FALSE(pager_history::write(partial, inbox));
+  PagerInbox restored;
+  EXPECT_FALSE(pager_history::restore(partial, restored));
+  EXPECT_EQ(restored.count(), 0u);
+
+  HistoryFile corrupt = good;
+  corrupt.bytes.back() ^= 0x20;
+  EXPECT_FALSE(pager_history::restore(corrupt, restored));
+  EXPECT_EQ(restored.count(), 0u);
+  EXPECT_EQ(restored.unreadCount(), 0u);
+
+  HistoryFile unknown = good;
+  unknown.bytes[3] = 2;
+  EXPECT_FALSE(pager_history::restore(unknown, restored));
+  EXPECT_EQ(restored.count(), 0u);
 }
 
 TEST(PagerText, KeepsPolishAndNormalizesLineBreaksAndFallbacks) {

@@ -1,0 +1,127 @@
+#pragma once
+
+#include "PagerInbox.h"
+
+namespace pager_history {
+
+namespace detail {
+
+constexpr uint8_t magic[] = {'P', 'G', 'H', 1};
+constexpr uint8_t channelFlag = 1;
+constexpr uint8_t unreadFlag = 2;
+constexpr uint8_t replyFlag = 4;
+constexpr uint32_t initialChecksum = 2166136261UL;
+
+struct Record {
+  uint8_t flags;
+  uint8_t epoch[4];
+  uint8_t recipientKey[PUB_KEY_SIZE];
+  char sender[sizeof(PagerInbox::Entry::sender)];
+  char text[sizeof(PagerInbox::Entry::text)];
+};
+
+inline void encode32(uint8_t* bytes, uint32_t value) {
+  for (int i = 0; i < 4; ++i) bytes[i] = uint8_t(value >> (8 * i));
+}
+
+inline uint32_t decode32(const uint8_t* bytes) {
+  uint32_t value = 0;
+  for (int i = 0; i < 4; ++i) value |= uint32_t(bytes[i]) << (8 * i);
+  return value;
+}
+
+inline void updateChecksum(uint32_t& checksum, const void* data, size_t size) {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < size; ++i) checksum = (checksum ^ bytes[i]) * 16777619UL;
+}
+
+template<class File>
+bool writePart(File& file, const void* data, size_t size, uint32_t& checksum) {
+  if (file.write(static_cast<const uint8_t*>(data), size) != size) return false;
+  updateChecksum(checksum, data, size);
+  return true;
+}
+
+template<class File>
+bool readPart(File& file, void* data, size_t size, uint32_t& checksum) {
+  if (file.read(data, size) != int(size)) return false;
+  updateChecksum(checksum, data, size);
+  return true;
+}
+
+template<class File>
+bool decode(File& file, PagerInbox* inbox) {
+  uint32_t checksum = initialChecksum;
+  uint8_t header[sizeof(magic) + 1];
+  if (!readPart(file, header, sizeof(header), checksum) ||
+      memcmp(header, magic, sizeof(magic)) != 0) return false;
+
+  uint8_t count = header[sizeof(magic)];
+  uint8_t storedChecksum[4];
+  if (count > PagerInbox::Capacity ||
+      file.size() != sizeof(header) + count * sizeof(Record) + sizeof(storedChecksum)) return false;
+
+  for (uint8_t i = 0; i < count; ++i) {
+    Record record;
+    if (!readPart(file, &record, sizeof(record), checksum)) return false;
+    if ((record.flags & ~(channelFlag | unreadFlag | replyFlag)) ||
+        ((record.flags & channelFlag) && (record.flags & replyFlag)) ||
+        !memchr(record.sender, '\0', sizeof(record.sender)) ||
+        !memchr(record.text, '\0', sizeof(record.text))) return false;
+
+    if (inbox) {
+      const auto* key = (record.flags & replyFlag) ? record.recipientKey : nullptr;
+      inbox->restore(record.sender, record.text, record.flags & channelFlag, record.flags & unreadFlag,
+                     key, decode32(record.epoch));
+    }
+  }
+  return file.read(storedChecksum, sizeof(storedChecksum)) == int(sizeof(storedChecksum)) &&
+         decode32(storedChecksum) == checksum;
+}
+
+}  // namespace detail
+
+constexpr size_t MaxFileSize = sizeof(detail::magic) + 1 + PagerInbox::Capacity * sizeof(detail::Record) + 4;
+
+template<class File>
+bool write(File& file, const PagerInbox& inbox) {
+  using namespace detail;
+  uint32_t checksum = initialChecksum;
+  uint8_t header[sizeof(magic) + 1];
+  memcpy(header, magic, sizeof(magic));
+  header[sizeof(magic)] = uint8_t(inbox.count());
+  if (!writePart(file, header, sizeof(header), checksum)) return false;
+
+  // Serialize oldest first so restoring the file naturally rebuilds the ring.
+  for (size_t i = inbox.count(); i > 0; --i) {
+    const auto& entry = inbox.at(i - 1);
+    Record record{};
+    if (entry.channel) record.flags |= channelFlag;
+    if (entry.unread) record.flags |= unreadFlag;
+    if (entry.canReply) record.flags |= replyFlag;
+    encode32(record.epoch, entry.receivedEpoch);
+    memcpy(record.recipientKey, entry.recipientKey, sizeof(record.recipientKey));
+    memcpy(record.sender, entry.sender, strlen(entry.sender) + 1);
+    memcpy(record.text, entry.text, strlen(entry.text) + 1);
+    if (!writePart(file, &record, sizeof(record), checksum)) return false;
+  }
+
+  uint8_t encodedChecksum[4];
+  encode32(encodedChecksum, checksum);
+  return file.write(encodedChecksum, sizeof(encodedChecksum)) == sizeof(encodedChecksum);
+}
+
+template<class File>
+bool restore(File& file, PagerInbox& inbox) {
+  inbox.clear();
+  if (detail::decode(file, &inbox)) return true;
+  inbox.clear();
+  return false;
+}
+
+template<class File>
+bool validate(File& file) {
+  return detail::decode(file, nullptr);
+}
+
+}  // namespace pager_history

@@ -1291,6 +1291,10 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
 }
 
 #if UI_PAGER
+void UITask::loadPagerHistory(Adafruit_LittleFS* filesystem) {
+  static_cast<PagerInboxScreen*>(msg_preview)->loadHistory(filesystem);
+}
+
 void UITask::onACKRecv(uint32_t ack_crc) {
   auto* inbox = static_cast<PagerInboxScreen*>(msg_preview);
   if (inbox->receiveReplyAck(ack_crc) && curr == inbox) _next_refresh = 100;
@@ -1361,6 +1365,9 @@ void UITask::setCurrScreen(UIScreen* c) {
   hardware-agnostic pre-shutdown activity should be done here
 */
 void UITask::shutdown(bool restart){
+#if UI_PAGER
+  static_cast<PagerInboxScreen*>(msg_preview)->flushHistory();
+#endif
 
   #ifdef PIN_BUZZER
   /* note: we have a choice here -
@@ -1554,6 +1561,9 @@ void UITask::loop() {
   if (buzzer.isPlaying())  buzzer.loop();
 #endif
 
+#if UI_PAGER
+  static_cast<PagerInboxScreen*>(msg_preview)->pollHistory();
+#endif
   if (curr) curr->poll();
 
   if (_display != NULL && _display->isOn()) {

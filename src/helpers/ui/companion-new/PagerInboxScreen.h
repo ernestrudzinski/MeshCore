@@ -1,15 +1,41 @@
 #pragma once
 
-#include "PagerInbox.h"
+#include "PagerHistory.h"
 #include "UITask.h"
 #include <helpers/ui/U8g2Display.h>
+#include <Adafruit_LittleFS.h>
 
 class PagerInboxScreen : public UIScreen {
 public:
   explicit PagerInboxScreen(UITask* task) : task(task) {}
 
   void addMessage(const char* sender, const char* text, bool channel, const uint8_t* recipientKey = nullptr) {
-    inbox.add(sender, text, channel, millis(), recipientKey);
+    const uint32_t epoch = task->getMesh()->getRTCClock()->getCurrentTime();
+    inbox.add(sender, text, channel, millis(), recipientKey, epoch);
+    markHistoryDirty();
+  }
+
+  void loadHistory(Adafruit_LittleFS* filesystem) {
+    historyFS = filesystem;
+    auto file = historyFS->open(historyPath(), Adafruit_LittleFS_Namespace::FILE_O_READ);
+    if (file) {
+      pager_history::restore(file, inbox);
+      file.close();
+    }
+  }
+
+  void pollHistory() {
+    if (historyDirty && uint32_t(millis() - historyDueFrom) >= historyDelay) flushHistory();
+  }
+
+  void flushHistory() {
+    if (!historyDirty) return;
+    if (saveHistory()) {
+      historyDirty = false;
+    } else {
+      historyDueFrom = millis();
+      historyDelay = 60000;  // Back off if QSPI is full or temporarily unavailable.
+    }
   }
 
   size_t count() const { return inbox.count(); }
@@ -82,7 +108,7 @@ public:
       return true;
     }
     if (key == KEY_ENTER && inbox.count()) {
-      inbox.markRead(index);
+      if (inbox.markRead(index)) markHistoryDirty();
       // The message stays open even if a burst overwrites its inbox entry.
       opened = inbox.at(index);
       page = 0;
@@ -110,6 +136,62 @@ private:
   uint32_t expectedAck = 0;
   uint32_t replySentAt = 0;
   uint32_t replyTimeout = 0;
+
+  Adafruit_LittleFS* historyFS = nullptr;
+  bool historyDirty = false;
+  uint32_t historyDueFrom = 0;
+  uint32_t historyDelay = 0;
+
+  static const char* historyPath() { return "/pager-history.bin"; }
+  static const char* temporaryHistoryPath() { return "/pager-history.tmp"; }
+
+  void markHistoryDirty() {
+    if (!historyFS || historyDirty) return;
+    historyDirty = true;
+    historyDueFrom = millis();
+    historyDelay = 10000;
+  }
+
+  bool saveHistory() {
+    using namespace Adafruit_LittleFS_Namespace;
+    const char* temp = temporaryHistoryPath();
+    if (historyFS->exists(temp) && !historyFS->remove(temp)) return false;
+    {
+      auto file = historyFS->open(temp, FILE_O_WRITE);
+      if (!file) return false;
+      const bool written = pager_history::write(file, inbox);
+      file.close();
+      if (!written) return false;
+    }
+    {
+      // The File wrapper does not report close or sync errors. Verify the
+      // complete snapshot before letting LittleFS replace the committed one.
+      auto file = historyFS->open(temp, FILE_O_READ);
+      if (!file) return false;
+      const bool valid = pager_history::validate(file);
+      file.close();
+      if (!valid) return false;
+    }
+    return historyFS->rename(temp, historyPath());
+  }
+
+  void formatAge(const PagerInbox::Entry& entry, char* age, size_t size) {
+    uint32_t elapsed;
+    if (entry.restored) {
+      const auto now = task->getMesh()->getRTCClock()->getCurrentTime();
+      if (entry.receivedEpoch == 0 || now < entry.receivedEpoch) {
+        snprintf(age, size, "--");
+        return;
+      }
+      elapsed = now - entry.receivedEpoch;
+    } else {
+      elapsed = uint32_t(millis() - entry.receivedAt) / 1000;
+    }
+    const auto seconds = static_cast<unsigned long>(elapsed);
+    if (seconds < 60) snprintf(age, size, "%lus", seconds);
+    else if (seconds < 3600) snprintf(age, size, "%lum", seconds / 60);
+    else snprintf(age, size, "%luh", seconds / 3600);
+  }
 
   static const char* replyText(size_t index) {
     static const char* const replies[replyCount] = {"Odebrałem", "Dziękuję", "Oddzwonię"};
@@ -283,11 +365,8 @@ private:
       display.setColor(focused ? UIColor::window_bkg : UIColor::primary_txt);
       if (entry.unread) display.fillRect(2, y + 4, 3, 3);
 
-      const unsigned long seconds = uint32_t(millis() - entry.receivedAt) / 1000;
       char age[12];
-      if (seconds < 60) snprintf(age, sizeof(age), "%lus", seconds);
-      else if (seconds < 3600) snprintf(age, sizeof(age), "%lum", seconds / 60);
-      else snprintf(age, sizeof(age), "%luh", seconds / 3600);
+      formatAge(entry, age, sizeof(age));
       const int ageX = display.width() - 2 - int(strlen(age)) * display.pagerGlyphWidth('0');
       drawName(display, entry, 8, y + 1, ageX - 10);
       display.drawPagerText(ageX, y + 1, age);

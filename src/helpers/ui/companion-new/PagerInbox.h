@@ -7,10 +7,13 @@
 class PagerInbox {
 public:
   static constexpr size_t Capacity = 32;
+  static constexpr uint32_t MinValidEpoch = 1735689600UL;
 
   struct Entry {
     uint32_t id;
     uint32_t receivedAt;
+    uint32_t receivedEpoch;
+    bool restored;
     bool channel;
     bool unread;
     bool canReply;
@@ -20,7 +23,7 @@ public:
   };
 
   void add(const char* sender, const char* text, bool channel, uint32_t receivedAt,
-           const uint8_t* recipientKey = nullptr) {
+           const uint8_t* recipientKey = nullptr, uint32_t receivedEpoch = 0) {
     Entry& entry = entries[next];
     if (used == Capacity) {
       if (entry.unread) --unread;
@@ -31,6 +34,8 @@ public:
     entry.id = nextId++;
     if (nextId == 0) ++nextId;
     entry.receivedAt = receivedAt;
+    entry.receivedEpoch = receivedEpoch >= MinValidEpoch ? receivedEpoch : 0;
+    entry.restored = false;
     entry.channel = channel;
     entry.unread = true;
     entry.canReply = !channel && recipientKey != nullptr;
@@ -45,6 +50,18 @@ public:
     next = (next + 1) % Capacity;
   }
 
+  void restore(const char* sender, const char* text, bool channel, bool isUnread,
+               const uint8_t* recipientKey, uint32_t receivedEpoch) {
+    add(sender, text, channel, 0, recipientKey, receivedEpoch);
+    entries[slot(0)].restored = true;
+    if (!isUnread) markRead(0);
+  }
+
+  void clear() {
+    used = unread = next = 0;
+    nextId = 1;
+  }
+
   size_t count() const { return used; }
   size_t unreadCount() const { return unread; }
 
@@ -57,12 +74,14 @@ public:
     return used;
   }
 
-  void markRead(size_t index) {
+  bool markRead(size_t index) {
     Entry& entry = entries[slot(index)];
     if (entry.unread) {
       entry.unread = false;
       --unread;
+      return true;
     }
+    return false;
   }
 
 private:

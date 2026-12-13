@@ -47,6 +47,10 @@ struct DiscoveredNode {
 };
 #endif
 
+#if UI_PAGER
+class Adafruit_LittleFS;
+#endif
+
 class UITask : public AbstractUITask {
   DisplayDriver* _display;
   SensorManager* _sensors;
@@ -111,6 +115,7 @@ public:
 
   void gotoHomeScreen() { setCurrScreen(home); }
 #if UI_PAGER
+  void loadPagerHistory(Adafruit_LittleFS* filesystem);
   void openPagerInbox();
   int getPagerUnreadCount() const;
 #endif
