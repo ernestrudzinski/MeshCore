@@ -31,3 +31,9 @@ pio run -e Xiao_nrf52_companion_radio_ble_ssd1309 -t create_uf2
 The build produces `.pio/build/Xiao_nrf52_companion_radio_ble_ssd1309/firmware.uf2`.
 
 After flashing, check that the boot logo appears and the Companion status screen follows. With battery power, let the screen blank after about 15 seconds and press K1 once to check that it wakes. The screen stays on while powered by USB.
+
+## Optional Back button for the pager target
+
+Connect a normally open momentary switch between the XIAO NFC2 pad (P0.10) and GND. The firmware enables the input pull-up.
+
+Build with `pio run -e Xiao_nrf52_companion_radio_ble_ssd1309_pager -t create_uf2`. A short Back press selects the previous page or message. Hold Back for about one second to return to Status. A press while the display is off wakes it.

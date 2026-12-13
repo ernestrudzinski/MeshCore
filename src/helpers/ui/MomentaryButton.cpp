@@ -67,6 +67,14 @@ int MomentaryButton::check(bool repeat_click) {
 
   int event = BUTTON_EVENT_NONE;
   int btn = _threshold > 0 ? (analogRead(_pin) < _threshold) : digitalRead(_pin);
+  if (_debounceMillis > 0) {
+    const unsigned long now = millis();
+    if (btn != _lastRawLevel) {
+      _lastRawLevel = btn;
+      _rawChangedAt = now;
+    }
+    if (now - _rawChangedAt < _debounceMillis) btn = prev;
+  }
   if (btn != prev) {
     if (isPressed(btn)) {
       down_at = millis();

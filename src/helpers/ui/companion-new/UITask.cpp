@@ -20,6 +20,10 @@
 
 #define LONG_PRESS_MILLIS   1200
 
+#if defined(UI_PAGER_BACK_PIN)
+static MomentaryButton pagerBackButton(UI_PAGER_BACK_PIN, LONG_PRESS_MILLIS, true, true, false);
+#endif
+
 // Used both for recent adverts and discovered nodes
 #ifndef UI_RECENT_LIST_SIZE
   #define UI_RECENT_LIST_SIZE 4
@@ -265,6 +269,10 @@ public:
     memset(recent, 0, sizeof(recent));
     recent_next_idx = 0;
   }
+
+#if defined(UI_PAGER_BACK_PIN)
+  void showStatus() { _page = HomePage::FIRST; }
+#endif
 
   void addToRecents(ContactInfo &contact) {
     auto p = &recent[recent_next_idx];
@@ -905,9 +913,15 @@ public:
       ++previewOffset;
       return true;
     }
-    if (c == KEY_PREV && previewOffset > 0) {
-      --previewOffset;
-      return true;
+    if (c == KEY_PREV || c == KEY_LEFT) {
+      if (previewOffset > 0) {
+        --previewOffset;
+        return true;
+      }
+      if (c == KEY_LEFT) {
+        _task->gotoHomeScreen();
+        return true;
+      }
     }
     if (c == KEY_ENTER) {
       _task->gotoHomeScreen();
@@ -943,6 +957,10 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 
 #if defined(PIN_USER_BTN)
   user_btn.begin();
+#endif
+#if defined(UI_PAGER_BACK_PIN)
+  pagerBackButton.setDebounceInterval(25);
+  pagerBackButton.begin();
 #endif
 #if defined(PIN_USER_BTN_ANA)
   analog_btn.begin();
@@ -1224,6 +1242,17 @@ void UITask::loop() {
     c = handleTripleClick(KEY_SELECT);
   }
   #endif  
+#endif
+#if defined(UI_PAGER_BACK_PIN)
+  const int backEvent = pagerBackButton.check();
+  if (c == 0) {
+    if (backEvent == BUTTON_EVENT_CLICK) {
+      c = checkDisplayOn(KEY_LEFT);
+    } else if (backEvent == BUTTON_EVENT_LONG_PRESS && checkDisplayOn(KEY_HOME) != 0) {
+      static_cast<HomeScreen*>(home)->showStatus();
+      gotoHomeScreen();
+    }
+  }
 #endif
 #if defined(UI_HAS_ROTARY_INPUT)
   RotaryInputEvent rotaryEv = rotary_input.poll();
