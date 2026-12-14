@@ -118,6 +118,7 @@ public:
   void loadPagerHistory(Adafruit_LittleFS* filesystem);
   void openPagerInbox();
   void openPagerClearConfirmation();
+  void openPagerContactMessage(const uint8_t* recipientKey);
   int getPagerUnreadCount() const;
 #endif
   void showAlert(const char* text, int duration_millis);

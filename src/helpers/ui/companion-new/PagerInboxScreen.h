@@ -1,5 +1,7 @@
 #pragma once
 
+#include "PagerFooter.h"
+
 #include "PagerHistory.h"
 #include "UITask.h"
 #include <helpers/ui/U8g2Display.h>
@@ -41,6 +43,10 @@ public:
   size_t count() const { return inbox.count(); }
   size_t unreadCount() const { return inbox.unreadCount(); }
   void showList() { view = View::List; }
+
+  bool composeTo(const uint8_t* recipientKey) {
+    return beginOutgoing(recipientKey, true);
+  }
 
   void showClearConfirmation() {
     rememberClearTarget();
@@ -140,6 +146,8 @@ private:
   Delivery delivery = Delivery::Failed;
   static constexpr size_t replyCount = 3;
   size_t replyIndex = 0;
+  uint8_t outgoingRecipient[PUB_KEY_SIZE]{};
+  bool composeFromContact = false;
   uint32_t expectedAck = 0;
   uint32_t replySentAt = 0;
   uint32_t replyTimeout = 0;
@@ -201,13 +209,7 @@ private:
       if (deleteActionSelected) {
         view = View::ConfirmRemove;
       } else {
-        poll();
-        if (delivery == Delivery::Waiting) {
-          task->showAlert("Czekam na ACK", 1000);
-        } else {
-          replyIndex = 0;
-          view = View::Replies;
-        }
+        beginOutgoing(opened.recipientKey, false);
       }
     } else {
       return false;
@@ -279,8 +281,21 @@ private:
     return replies[index];
   }
 
+  bool beginOutgoing(const uint8_t* recipientKey, bool fromContact) {
+    poll();
+    if (delivery == Delivery::Waiting) {
+      task->showAlert("Czekam na ACK", 1000);
+      return false;
+    }
+    memcpy(outgoingRecipient, recipientKey, sizeof(outgoingRecipient));
+    composeFromContact = fromContact;
+    replyIndex = 0;
+    view = View::Replies;
+    return true;
+  }
+
   const ContactInfo* findReplyContact() {
-    const auto* contact = task->getMesh()->lookupContactByPubKey(opened.recipientKey, sizeof(opened.recipientKey));
+    const auto* contact = task->getMesh()->lookupContactByPubKey(outgoingRecipient, sizeof(outgoingRecipient));
     return contact && contact->type == ADV_TYPE_CHAT ? contact : nullptr;
   }
 
@@ -302,7 +317,8 @@ private:
     switch (view) {
       case View::Replies:
         if (backwards) {
-          if (replyIndex > 0) --replyIndex;
+          if (composeFromContact) task->gotoHomeScreen();
+          else if (replyIndex > 0) --replyIndex;
           else view = View::Actions;
         } else if (key == KEY_NEXT) {
           replyIndex = (replyIndex + 1) % replyCount;
@@ -319,7 +335,8 @@ private:
         return true;
       case View::ReplyResult:
         if (!backwards) return false;
-        view = View::Message;
+        if (composeFromContact) task->gotoHomeScreen();
+        else view = View::Message;
         return true;
       default:
         return false;
@@ -359,10 +376,8 @@ private:
 
   static void drawFooter(U8g2Display& display, const char* left, const char* right) {
     display.setColor(UIColor::primary_txt);
-    display.fillRect(0, 54, display.width(), 1);
-    display.setTextSize(1);
-    display.drawTextLeftAlign(1, 57, left);
-    display.drawTextRightAlign(display.width() - 1, 57, right);
+    display.fillRect(0, pagerFooterTextY(display) - 1, display.width(), 1);
+    drawPagerFooter(display, left, right);
   }
 
   static void drawPanelHeader(U8g2Display& display, const char* title) {
@@ -403,7 +418,7 @@ private:
   }
 
   void renderReplies(U8g2Display& display) {
-    drawPanelHeader(display, "Szybka odpowiedź");
+    drawPanelHeader(display, composeFromContact ? "Napisz" : "Szybka odpowiedź");
     for (size_t i = 0; i < replyCount; ++i) {
       drawActionRow(display, 14 + 13 * int(i), replyText(i), i == replyIndex);
     }
@@ -411,15 +426,12 @@ private:
   }
 
   void renderReplyConfirmation(U8g2Display& display) {
-    drawPanelHeader(display, "Wyślij odpowiedź");
+    drawPanelHeader(display, composeFromContact ? "Wyślij wiadomość" : "Wyślij odpowiedź");
     const auto* contact = findReplyContact();
     if (contact) {
-      char prefix[9];
-      mesh::Utils::toHex(prefix, contact->id.pub_key, 4);
       display.drawPagerText(1, 15, "Do:");
       drawFitText(display, contact->name, 26, 15, display.width() - 27);
       display.drawPagerText(1, 28, replyText(replyIndex));
-      display.drawPagerText(1, 41, prefix);
     } else {
       display.drawPagerText(1, 24, "Brak kontaktu");
     }
@@ -427,7 +439,7 @@ private:
   }
 
   void renderReplyResult(U8g2Display& display) {
-    drawPanelHeader(display, "Odpowiedź");
+    drawPanelHeader(display, composeFromContact ? "Wiadomość" : "Odpowiedź");
     const char* status = "";
     switch (delivery) {
       case Delivery::Failed: status = "Błąd wysyłki"; break;

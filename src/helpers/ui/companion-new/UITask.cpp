@@ -2,6 +2,9 @@
 #include <helpers/TxtDataHelpers.h>
 #include "target.h"
 #if UI_PAGER
+  #include "PagerFavorites.h"
+  #include "PagerFooter.h"
+  #include <algorithm>
   #include "PagerInboxScreen.h"
 #endif
 #include <time.h>
@@ -137,6 +140,9 @@ class HomeScreen : public UIScreen {
     CLEAR_INBOX,
     CONTACTS,
     DISPLAY_SETTINGS,
+#ifdef PIN_BUZZER
+    TOGGLE_BUZZER,
+#endif
     RADIO,
     RECENT,
 #else
@@ -189,6 +195,9 @@ class HomeScreen : public UIScreen {
     { RADIO, "Radio" },
     { RECENT, "Ostatnie ogłoszenia" },
     { DISPLAY_SETTINGS, "Ekran" },
+#ifdef PIN_BUZZER
+    { TOGGLE_BUZZER, "Dźwięk" },
+#endif
 #ifdef BLE_PIN_CODE
     { BLUETOOTH, "Bluetooth" },
 #endif
@@ -213,47 +222,71 @@ class HomeScreen : public UIScreen {
   int contactIndex = 0;
   int settingIndex = 0;
   uint8_t contactKey[PUB_KEY_SIZE]{};
-  bool contactDetails = false;
+  enum class ContactView { List, Details, Actions };
+  ContactView contactView = ContactView::List;
+  bool favoriteAction = false;
+  PagerFavorites favorites;
+  uint16_t contactSlots[MAX_CONTACTS];
 
-  bool readContact(int index, ContactInfo& contact) {
+  int refreshContactOrder() {
     auto* mesh = _task->getMesh();
-    const int first = mesh->getTotalContactSlots() - mesh->getNumContacts();
-    return mesh->getContactByIdx(first + index, contact);
+    const int count = mesh->getNumContacts();
+    int favoriteEnd = 0;
+    int otherBegin = count;
+    const int first = mesh->getTotalContactSlots() - count;
+    ContactInfo contact;
+    for (int slot = first; slot < mesh->getTotalContactSlots(); ++slot) {
+      if (!mesh->getContactByIdx(slot, contact)) return 0;
+      if (favorites.contains(contact.id.pub_key)) contactSlots[favoriteEnd++] = slot;
+      else contactSlots[--otherBegin] = slot;
+    }
+    std::reverse(contactSlots + otherBegin, contactSlots + count);
+    if (contactIndex >= count) contactIndex = count ? count - 1 : 0;
+    return count;
   }
 
-  void drawPagerLabel(U8g2Display& display, int x, int y, const char* label) {
+  void selectOpenedContact() {
+    const int count = refreshContactOrder();
+    ContactInfo contact;
+    for (int index = 0; index < count; ++index) {
+      if (_task->getMesh()->getContactByIdx(contactSlots[index], contact) &&
+          memcmp(contactKey, contact.id.pub_key, sizeof(contactKey)) == 0) {
+        contactIndex = index;
+        return;
+      }
+    }
+  }
+
+  void drawPagerLabel(U8g2Display& display, int x, int y, const char* label, bool favorite = false) {
     char clean[40];
     auto glyphWidth = [&display](uint32_t glyph) { return display.pagerGlyphWidth(glyph); };
     pager_text::sanitize(label, clean, sizeof(clean), glyphWidth);
-    const int available = display.width() - x - 1;
+    const int starWidth = favorite ? glyphWidth('*') : 0;
+    const int rightInset = favorite ? starWidth + 4 : 1;
+    const int available = display.width() - x - rightInset;
     const size_t fit = pager_text::fitPrefix(clean, available, glyphWidth);
     if (clean[fit]) {
       const size_t ellipsis = pager_text::fitPrefix(clean, available - 3 * glyphWidth('.'), glyphWidth);
       strcpy(clean + ellipsis, "...");
     }
     display.drawPagerText(x, y, clean);
+    if (favorite) display.drawPagerText(display.width() - starWidth - 2, y, "*");
   }
 
-  void drawPagerRow(U8g2Display& display, int row, const char* label, bool selected) {
+  void drawPagerRow(U8g2Display& display, int row, const char* label, bool selected, bool favorite = false) {
     const int y = 14 + row * 13;
     display.setColor(UIColor::primary_txt);
     if (selected) {
       display.fillRect(0, y, display.width(), 12);
       display.setColor(UIColor::window_bkg);
     }
-    drawPagerLabel(display, 2, y + 1, label);
-  }
-
-  void drawPagerFooter(DisplayDriver& display, const char* left, const char* right) {
-    display.setColor(UIColor::primary_txt);
-    display.setTextSize(1);
-    display.drawTextLeftAlign(1, 57, left);
-    display.drawTextRightAlign(display.width() - 1, 57, right);
+    drawPagerLabel(display, 2, y + 1, label, favorite);
   }
 
   void renderPagerPanel(U8g2Display& display) {
     auto* mesh = _task->getMesh();
     const char* title = _page == MENU ? "Menu" : _page == CONTACTS ? "Kontakty" : "Ekran";
+    if (_page == CONTACTS && contactView == ContactView::Actions) title = "Akcje kontaktu";
     display.setColor(UIColor::primary_txt);
     display.setPagerTextFont();
     display.drawPagerText(1, 0, title);
@@ -264,7 +297,14 @@ class HomeScreen : public UIScreen {
       const int first = menuIndex / listRows * listRows;
       for (int row = 0; row < listRows && first + row < menuSize; ++row) {
         const int index = first + row;
-        drawPagerRow(display, row, menuItems[index].label, index == menuIndex);
+        const auto& item = menuItems[index];
+        const char* label = item.label;
+#ifdef PIN_BUZZER
+        if (item.page == TOGGLE_BUZZER) {
+          label = _task->isBuzzerQuiet() ? "Dźwięk: wył." : "Dźwięk: wł.";
+        }
+#endif
+        drawPagerRow(display, row, label, index == menuIndex);
       }
     } else if (_page == DISPLAY_SETTINGS) {
       char delayLabel[32];
@@ -275,31 +315,38 @@ class HomeScreen : public UIScreen {
       drawPagerRow(display, 1, delayLabel, settingIndex == 1);
       display.setColor(UIColor::primary_txt);
       display.drawPagerText(2, 41, "Wygasza na baterii");
-    } else if (contactDetails) {
+    } else if (contactView != ContactView::List) {
       const auto* contact = mesh->lookupContactByPubKey(contactKey, sizeof(contactKey));
-      if (contact) {
+      action = "";
+      if (contact && contactView == ContactView::Actions) {
+        const bool canWrite = contact->type == ADV_TYPE_CHAT;
+        if (canWrite) drawPagerRow(display, 0, "Napisz", !favoriteAction);
+        const char* label = favorites.contains(contactKey) ? "Usuń z ulubionych" : "Dodaj do ulubionych";
+        drawPagerRow(display, canWrite ? 1 : 0, label, favoriteAction || !canWrite);
+        action = canWrite ? "Dalej / OK" : "OK";
+      } else if (contact) {
         char prefix[9];
         mesh::Utils::toHex(prefix, contact->id.pub_key, 4);
-        drawPagerLabel(display, 1, 18, contact->name);
+        drawPagerLabel(display, 1, 18, contact->name, favorites.contains(contactKey));
         display.drawPagerText(1, 34, "Klucz:");
         display.drawPagerText(52, 34, prefix);
+        action = "Akcje";
       } else {
         display.drawPagerText(1, 25, "Kontakt usunięty");
       }
-      action = "";
     } else {
-      const int count = mesh->getNumContacts();
+      const int count = refreshContactOrder();
       if (count == 0) {
         display.drawPagerText(1, 25, "Brak kontaktów");
         action = "";
       } else {
-        if (contactIndex >= count) contactIndex = count - 1;
         const int first = contactIndex / listRows * listRows;
         ContactInfo contact;
         for (int row = 0; row < listRows && first + row < count; ++row) {
           const int index = first + row;
-          if (readContact(index, contact)) {
-            drawPagerRow(display, row, contact.name[0] ? contact.name : "Bez nazwy", index == contactIndex);
+          if (mesh->getContactByIdx(contactSlots[index], contact)) {
+            const char* name = contact.name[0] ? contact.name : "Bez nazwy";
+            drawPagerRow(display, row, name, index == contactIndex, favorites.contains(contact.id.pub_key));
           }
         }
         char position[18];
@@ -361,29 +408,58 @@ class HomeScreen : public UIScreen {
           _task->openPagerInbox();
         } else if (target == CLEAR_INBOX) {
           _task->openPagerClearConfirmation();
+#ifdef PIN_BUZZER
+        } else if (target == TOGGLE_BUZZER) {
+          _task->toggleBuzzer();
+#endif
         } else {
           _page = target;
           if (target == CONTACTS) {
             contactIndex = 0;
-            contactDetails = false;
+            contactView = ContactView::List;
           }
           if (target == DISPLAY_SETTINGS) settingIndex = 0;
         }
         return true;
       }
     } else if (_page == CONTACTS) {
-      if (contactDetails) {
-        if (back) contactDetails = false;
+      auto* mesh = _task->getMesh();
+      if (contactView == ContactView::Actions) {
+        if (back) {
+          contactView = ContactView::Details;
+        } else if (const auto* contact = mesh->lookupContactByPubKey(contactKey, sizeof(contactKey))) {
+          const bool canWrite = contact->type == ADV_TYPE_CHAT;
+          if (key == KEY_NEXT || key == KEY_RIGHT) {
+            if (canWrite) favoriteAction = !favoriteAction;
+          } else if (key == KEY_ENTER) {
+            if (canWrite && !favoriteAction) {
+              _task->openPagerContactMessage(contactKey);
+            } else if (favorites.toggle(contactKey, *mesh)) {
+              contactView = ContactView::Details;
+            } else {
+              _task->showAlert("Blad zapisu", 1000);
+            }
+          }
+        }
         return true;
       }
-      const int count = _task->getMesh()->getNumContacts();
-      if (contactIndex >= count) contactIndex = count > 0 ? count - 1 : 0;
+      if (contactView == ContactView::Details) {
+        if (back) {
+          contactView = ContactView::List;
+          selectOpenedContact();
+        } else if (key == KEY_ENTER && mesh->lookupContactByPubKey(contactKey, sizeof(contactKey))) {
+          favoriteAction = false;
+          contactView = ContactView::Actions;
+        }
+        return true;
+      }
+      const int count = refreshContactOrder();
       if (handlePagerListKey(key, contactIndex, count)) return true;
       if (key == KEY_ENTER) {
         ContactInfo contact;
-        if (readContact(contactIndex, contact)) {
+        if (count && mesh->getContactByIdx(contactSlots[contactIndex], contact)) {
           memcpy(contactKey, contact.id.pub_key, sizeof(contactKey));
-          contactDetails = true;
+          contactView = ContactView::Details;
         }
         return true;
       }
@@ -501,6 +577,10 @@ public:
     memset(recent, 0, sizeof(recent));
     recent_next_idx = 0;
   }
+
+#if UI_PAGER
+  void loadPagerFavorites(Adafruit_LittleFS* filesystem) { favorites.load(filesystem); }
+#endif
 
 #if UI_PAGER || defined(UI_PAGER_BACK_PIN)
   void showStatus() { _page = HomePage::FIRST; }
@@ -1297,6 +1377,7 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
 #if UI_PAGER
 void UITask::loadPagerHistory(Adafruit_LittleFS* filesystem) {
   static_cast<PagerInboxScreen*>(msg_preview)->loadHistory(filesystem);
+  static_cast<HomeScreen*>(home)->loadPagerFavorites(filesystem);
 }
 
 void UITask::onACKRecv(uint32_t ack_crc) {
@@ -1307,6 +1388,12 @@ void UITask::onACKRecv(uint32_t ack_crc) {
 void UITask::openPagerInbox() {
   static_cast<PagerInboxScreen*>(msg_preview)->showList();
   setCurrScreen(msg_preview);
+}
+
+void UITask::openPagerContactMessage(const uint8_t* recipientKey) {
+  if (static_cast<PagerInboxScreen*>(msg_preview)->composeTo(recipientKey)) {
+    setCurrScreen(msg_preview);
+  }
 }
 
 void UITask::openPagerClearConfirmation() {
@@ -1471,8 +1558,10 @@ void UITask::loop() {
 #else
     c = handleLongPress(KEY_ENTER);
 #endif
+#if !UI_PAGER || !defined(UI_PAGER_BACK_PIN)
   } else if (ev == BUTTON_EVENT_DOUBLE_CLICK) {
     c = handleDoubleClick(KEY_PREV);
+#endif
   } else if (ev == BUTTON_EVENT_TRIPLE_CLICK) {
     c = handleTripleClick(KEY_SELECT);
   }
