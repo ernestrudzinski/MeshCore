@@ -32,14 +32,19 @@ The build produces `.pio/build/Xiao_nrf52_companion_radio_ble_ssd1309/firmware.u
 
 After flashing, check that the boot logo appears and the Companion status screen follows. With battery power, let the screen blank after about 15 seconds and press K1 once to check that it wakes. The screen stays on while powered by USB.
 
-## Optional Back button for the pager target
+## Oscar Pager with two buttons and a buzzer
 
-Connect a normally open momentary switch between the XIAO NFC2 pad (P0.10) and GND. The firmware enables the input pull-up.
+The `Xiao_nrf52_companion_radio_ble_ssd1309_pager` target uses the following wiring.
 
-Build with `pio run -e Xiao_nrf52_companion_radio_ble_ssd1309_pager -t create_uf2`. A short Back press selects the previous page or message. Hold Back for about one second to return to Status. A press while the display is off wakes it.
+| Signal | Connection |
+| --- | --- |
+| Left button, Back | Normally open switch between NFC2 (P0.10) and GND |
+| Right button, Next / OK | Normally open switch between NFC1 (P0.09) and GND |
+| Passive buzzer | XIAO D0 (P0.02) drives the transistor circuit |
+| OLED pin 16 `/RESET` | External RC power-on reset |
 
-### Oscar Pager enclosure layout
+Isolate the Wio board's original K1 connection to D0 before using D0 as an output. The SSD1309 I²C wiring is the same as in the table above. Place both buttons along the bottom edge below the OLED.
 
-Place both buttons along the bottom edge below the OLED. Put **Back** (P0.10/NFC2) on the left and **Next / OK** (K1 on D0) on the right. A short K1 press advances and a long K1 press selects the current item.
+Build with `pio run -e Xiao_nrf52_companion_radio_ble_ssd1309_pager -t create_uf2`. A short Back press selects the previous item or page. Hold Back to return to Status. A short Next press advances and a long Next press selects the current item. A press while the display is off wakes it.
 
-For a future menu update, align the on-screen button hints with the two physical buttons along the bottom of the display.
+Triple-click Next / OK to toggle the buzzer. Incoming messages sound while the pager has no Companion connection.
