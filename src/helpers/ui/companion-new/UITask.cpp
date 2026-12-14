@@ -139,6 +139,7 @@ class HomeScreen : public UIScreen {
     MESSAGES,
     CLEAR_INBOX,
     CONTACTS,
+    CHANNELS,
     DISPLAY_SETTINGS,
 #ifdef PIN_BUZZER
     TOGGLE_BUZZER,
@@ -192,6 +193,7 @@ class HomeScreen : public UIScreen {
   static constexpr MenuItem menuItems[] = {
     { MESSAGES, "Wiadomości" },
     { CONTACTS, "Kontakty" },
+    { CHANNELS, "Kanały" },
     { RADIO, "Radio" },
     { RECENT, "Ostatnie ogłoszenia" },
     { DISPLAY_SETTINGS, "Ekran" },
@@ -220,6 +222,8 @@ class HomeScreen : public UIScreen {
   static constexpr int menuSize = sizeof(menuItems) / sizeof(menuItems[0]);
   int menuIndex = 0;
   int contactIndex = 0;
+  int channelIndex = 0;
+  int channelSlots[MAX_GROUP_CHANNELS];
   int settingIndex = 0;
   uint8_t contactKey[PUB_KEY_SIZE]{};
   enum class ContactView { List, Details, Actions };
@@ -242,6 +246,18 @@ class HomeScreen : public UIScreen {
     }
     std::reverse(contactSlots + otherBegin, contactSlots + count);
     if (contactIndex >= count) contactIndex = count ? count - 1 : 0;
+    return count;
+  }
+
+  int refreshChannelList() {
+    int count = 0;
+    ChannelDetails channel;
+    for (int slot = 0; slot < MAX_GROUP_CHANNELS; ++slot) {
+      if (_task->getMesh()->getChannel(slot, channel) && channel.name[0]) {
+        channelSlots[count++] = slot;
+      }
+    }
+    if (channelIndex >= count) channelIndex = count ? count - 1 : 0;
     return count;
   }
 
@@ -275,18 +291,23 @@ class HomeScreen : public UIScreen {
 
   void drawPagerRow(U8g2Display& display, int row, const char* label, bool selected, bool favorite = false) {
     const int y = 14 + row * 13;
+    setPagerRowColor(display, y, selected);
+    drawPagerLabel(display, 2, y + 1, label, favorite);
+  }
+
+  void setPagerRowColor(U8g2Display& display, int y, bool selected) {
     display.setColor(UIColor::primary_txt);
     if (selected) {
       display.fillRect(0, y, display.width(), 12);
       display.setColor(UIColor::window_bkg);
     }
-    drawPagerLabel(display, 2, y + 1, label, favorite);
   }
 
   void renderPagerPanel(U8g2Display& display) {
     auto* mesh = _task->getMesh();
     const char* title = _page == MENU ? "Menu" : _page == CONTACTS ? "Kontakty" : "Ekran";
     if (_page == CONTACTS && contactView == ContactView::Actions) title = "Akcje kontaktu";
+    if (_page == CHANNELS) title = "Kanały";
     display.setColor(UIColor::primary_txt);
     display.setPagerTextFont();
     display.drawPagerText(1, 0, title);
@@ -315,6 +336,24 @@ class HomeScreen : public UIScreen {
       drawPagerRow(display, 1, delayLabel, settingIndex == 1);
       display.setColor(UIColor::primary_txt);
       display.drawPagerText(2, 41, "Wygasza na baterii");
+    } else if (_page == CHANNELS) {
+      const int count = refreshChannelList();
+      if (count) {
+        const int first = channelIndex / listRows * listRows;
+        for (int row = 0; row < listRows && first + row < count; ++row) {
+          const int index = first + row;
+          ChannelDetails channel;
+          if (mesh->getChannel(channelSlots[index], channel)) {
+            const int y = 14 + row * 13;
+            setPagerRowColor(display, y, index == channelIndex);
+            drawPagerChannelLabel(display, channel, 2, y + 1);
+          }
+        }
+        action = "Dalej / OK";
+      } else {
+        display.drawPagerText(1, 25, "Brak kanałów");
+        action = "";
+      }
     } else if (contactView != ContactView::List) {
       const auto* contact = mesh->lookupContactByPubKey(contactKey, sizeof(contactKey));
       action = "";
@@ -418,6 +457,7 @@ class HomeScreen : public UIScreen {
             contactIndex = 0;
             contactView = ContactView::List;
           }
+          if (target == CHANNELS) channelIndex = 0;
           if (target == DISPLAY_SETTINGS) settingIndex = 0;
         }
         return true;
@@ -460,6 +500,16 @@ class HomeScreen : public UIScreen {
         if (count && mesh->getContactByIdx(contactSlots[contactIndex], contact)) {
           memcpy(contactKey, contact.id.pub_key, sizeof(contactKey));
           contactView = ContactView::Details;
+        }
+        return true;
+      }
+    } else if (_page == CHANNELS) {
+      const int count = refreshChannelList();
+      if (handlePagerListKey(key, channelIndex, count)) return true;
+      if (key == KEY_ENTER) {
+        ChannelDetails channel;
+        if (count && _task->getMesh()->getChannel(channelSlots[channelIndex], channel) && channel.name[0]) {
+          _task->openPagerChannelMessage(channelSlots[channelIndex], channel);
         }
         return true;
       }
@@ -636,7 +686,7 @@ public:
 
   int render(DisplayDriver& display) override {
 #if UI_PAGER
-    if (_page == MENU || _page == CONTACTS || _page == DISPLAY_SETTINGS) {
+    if (_page == MENU || _page == CONTACTS || _page == CHANNELS || _page == DISPLAY_SETTINGS) {
       renderPagerPanel(static_cast<U8g2Display&>(display));
       return 1000;
     }
@@ -1352,7 +1402,7 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
 
 void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) {
 #if UI_PAGER
-  static_cast<PagerInboxScreen*>(msg_preview)->addMessage(channel_details.name, text, true);
+  static_cast<PagerInboxScreen*>(msg_preview)->addChannelMessage(channel_details, text);
 #else
   uint8_t path_count = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0xFF;
   ((MsgPreviewScreen *) msg_preview)->addPreview(path_count, channel_details.name, text);
@@ -1392,6 +1442,12 @@ void UITask::openPagerInbox() {
 
 void UITask::openPagerContactMessage(const uint8_t* recipientKey) {
   if (static_cast<PagerInboxScreen*>(msg_preview)->composeTo(recipientKey)) {
+    setCurrScreen(msg_preview);
+  }
+}
+
+void UITask::openPagerChannelMessage(int slot, const ChannelDetails& channel) {
+  if (static_cast<PagerInboxScreen*>(msg_preview)->composeToChannel(slot, channel)) {
     setCurrScreen(msg_preview);
   }
 }

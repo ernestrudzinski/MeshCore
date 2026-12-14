@@ -6,10 +6,14 @@ namespace pager_history {
 
 namespace detail {
 
-constexpr uint8_t magic[] = {'P', 'G', 'H', 1};
+constexpr uint8_t magic[] = {'P', 'G', 'H'};
+constexpr uint8_t legacyVersion = 1;
+constexpr uint8_t versionWithChannelType = 2;
+constexpr size_t headerSize = sizeof(magic) + 2;  // magic, version, record count
 constexpr uint8_t channelFlag = 1;
 constexpr uint8_t unreadFlag = 2;
 constexpr uint8_t replyFlag = 4;
+constexpr uint8_t privateChannelFlag = 8;
 constexpr uint32_t initialChecksum = 2166136261UL;
 
 struct Record {
@@ -52,11 +56,15 @@ bool readPart(File& file, void* data, size_t size, uint32_t& checksum) {
 template<class File>
 bool decode(File& file, PagerInbox* inbox) {
   uint32_t checksum = initialChecksum;
-  uint8_t header[sizeof(magic) + 1];
+  uint8_t header[headerSize];
   if (!readPart(file, header, sizeof(header), checksum) ||
       memcmp(header, magic, sizeof(magic)) != 0) return false;
 
-  uint8_t count = header[sizeof(magic)];
+  const uint8_t version = header[sizeof(magic)];
+  if (version != legacyVersion && version != versionWithChannelType) return false;
+  const uint8_t allowedFlags = channelFlag | unreadFlag | replyFlag |
+                               (version == versionWithChannelType ? privateChannelFlag : 0);
+  const uint8_t count = header[sizeof(magic) + 1];
   uint8_t storedChecksum[4];
   if (count > PagerInbox::Capacity ||
       file.size() != sizeof(header) + count * sizeof(Record) + sizeof(storedChecksum)) return false;
@@ -64,15 +72,17 @@ bool decode(File& file, PagerInbox* inbox) {
   for (uint8_t i = 0; i < count; ++i) {
     Record record;
     if (!readPart(file, &record, sizeof(record), checksum)) return false;
-    if ((record.flags & ~(channelFlag | unreadFlag | replyFlag)) ||
-        ((record.flags & channelFlag) && (record.flags & replyFlag)) ||
+    const bool channel = record.flags & channelFlag;
+    const bool privateChannel = record.flags & privateChannelFlag;
+    if ((record.flags & ~allowedFlags) || (channel && (record.flags & replyFlag)) ||
+        (privateChannel && !channel) ||
         !memchr(record.sender, '\0', sizeof(record.sender)) ||
         !memchr(record.text, '\0', sizeof(record.text))) return false;
 
     if (inbox) {
       const auto* key = (record.flags & replyFlag) ? record.recipientKey : nullptr;
-      inbox->restore(record.sender, record.text, record.flags & channelFlag, record.flags & unreadFlag,
-                     key, decode32(record.epoch));
+      inbox->restore(record.sender, record.text, channel, record.flags & unreadFlag,
+                     key, decode32(record.epoch), privateChannel);
     }
   }
   return file.read(storedChecksum, sizeof(storedChecksum)) == int(sizeof(storedChecksum)) &&
@@ -81,16 +91,17 @@ bool decode(File& file, PagerInbox* inbox) {
 
 }  // namespace detail
 
-constexpr size_t MaxFileSize = sizeof(detail::magic) + 1 + PagerInbox::Capacity * sizeof(detail::Record) + 4;
+constexpr size_t MaxFileSize = detail::headerSize + PagerInbox::Capacity * sizeof(detail::Record) + 4;
 
 template<class File>
 bool write(File& file, const PagerInbox& inbox, size_t skipIndex = 0, size_t skipCount = 0) {
   using namespace detail;
   if (skipIndex > inbox.count() || skipCount > inbox.count() - skipIndex) return false;
   uint32_t checksum = initialChecksum;
-  uint8_t header[sizeof(magic) + 1];
+  uint8_t header[headerSize];
   memcpy(header, magic, sizeof(magic));
-  header[sizeof(magic)] = uint8_t(inbox.count() - skipCount);
+  header[sizeof(magic)] = versionWithChannelType;
+  header[sizeof(magic) + 1] = uint8_t(inbox.count() - skipCount);
   if (!writePart(file, header, sizeof(header), checksum)) return false;
 
   // Serialize oldest first so restoring the file naturally rebuilds the ring.
@@ -102,6 +113,7 @@ bool write(File& file, const PagerInbox& inbox, size_t skipIndex = 0, size_t ski
     if (entry.channel) record.flags |= channelFlag;
     if (entry.unread) record.flags |= unreadFlag;
     if (entry.canReply) record.flags |= replyFlag;
+    if (entry.privateChannel) record.flags |= privateChannelFlag;
     encode32(record.epoch, entry.receivedEpoch);
     memcpy(record.recipientKey, entry.recipientKey, sizeof(record.recipientKey));
     memcpy(record.sender, entry.sender, strlen(entry.sender) + 1);

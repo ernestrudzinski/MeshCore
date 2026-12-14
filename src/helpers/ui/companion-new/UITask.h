@@ -119,6 +119,8 @@ public:
   void openPagerInbox();
   void openPagerClearConfirmation();
   void openPagerContactMessage(const uint8_t* recipientKey);
+  void openPagerChannelMessage(int slot, const ChannelDetails& channel);
+  const char* getPagerNodeName() const { return _node_prefs->node_name; }
   int getPagerUnreadCount() const;
 #endif
   void showAlert(const char* text, int duration_millis);

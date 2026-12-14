@@ -48,3 +48,9 @@ Isolate the Wio board's original K1 connection to D0 before using D0 as an outpu
 Build with `pio run -e Xiao_nrf52_companion_radio_ble_ssd1309_pager -t create_uf2`. A short Back press selects the previous item or page. Hold Back to return to Status. A short Next press advances and a long Next press selects the current item. A press while the display is off wakes it.
 
 Triple-click Next / OK to toggle the buzzer. Incoming messages sound while the pager has no Companion connection.
+
+### Send a channel message from Oscar Pager
+
+Open **Menu → Kanały**, select a saved channel, then select a message template. The confirmation screen shows the channel name and the message below it. Hold **Dalej / OK** to send, or press **Wstecz** to return to the templates. **Wysłano** means the pager queued the packet for transmission. Check receipt on another node subscribed to the same channel.
+
+The channel list and confirmation screen prefix the default public and standard hashtag channels with `#`. A padlock marks a channel configured with its own shared key. New messages from these channels show the padlock in **Skrzynka** and in the open message header. The pager stores the marker with the message in its versioned QSPI history. The current firmware reads the earlier history format, where channel entries display `#`.

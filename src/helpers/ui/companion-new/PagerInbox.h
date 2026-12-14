@@ -15,6 +15,7 @@ public:
     uint32_t receivedEpoch;
     bool restored;
     bool channel;
+    bool privateChannel;
     bool unread;
     bool canReply;
     uint8_t recipientKey[PUB_KEY_SIZE];
@@ -23,7 +24,7 @@ public:
   };
 
   void add(const char* sender, const char* text, bool channel, uint32_t receivedAt,
-           const uint8_t* recipientKey = nullptr, uint32_t receivedEpoch = 0) {
+           const uint8_t* recipientKey = nullptr, uint32_t receivedEpoch = 0, bool privateChannel = false) {
     Entry& entry = entries[next];
     if (used == Capacity) {
       if (entry.unread) --unread;
@@ -37,6 +38,7 @@ public:
     entry.receivedEpoch = receivedEpoch >= MinValidEpoch ? receivedEpoch : 0;
     entry.restored = false;
     entry.channel = channel;
+    entry.privateChannel = channel && privateChannel;
     entry.unread = true;
     entry.canReply = !channel && recipientKey != nullptr;
     if (entry.canReply) memcpy(entry.recipientKey, recipientKey, sizeof(entry.recipientKey));
@@ -51,8 +53,8 @@ public:
   }
 
   void restore(const char* sender, const char* text, bool channel, bool isUnread,
-               const uint8_t* recipientKey, uint32_t receivedEpoch) {
-    add(sender, text, channel, 0, recipientKey, receivedEpoch);
+               const uint8_t* recipientKey, uint32_t receivedEpoch, bool privateChannel = false) {
+    add(sender, text, channel, 0, recipientKey, receivedEpoch, privateChannel);
     entries[slot(0)].restored = true;
     if (!isUnread) markRead(0);
   }

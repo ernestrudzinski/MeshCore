@@ -1,5 +1,6 @@
 #pragma once
 
+#include "PagerChannelLabel.h"
 #include "PagerFooter.h"
 
 #include "PagerHistory.h"
@@ -11,10 +12,15 @@ class PagerInboxScreen : public UIScreen {
 public:
   explicit PagerInboxScreen(UITask* task) : task(task) {}
 
-  void addMessage(const char* sender, const char* text, bool channel, const uint8_t* recipientKey = nullptr) {
+  void addMessage(const char* sender, const char* text, bool channel, const uint8_t* recipientKey = nullptr,
+                  bool privateChannel = false) {
     const uint32_t epoch = task->getMesh()->getRTCClock()->getCurrentTime();
-    inbox.add(sender, text, channel, millis(), recipientKey, epoch);
+    inbox.add(sender, text, channel, millis(), recipientKey, epoch, privateChannel);
     markHistoryDirty();
+  }
+
+  void addChannelMessage(const ChannelDetails& channel, const char* text) {
+    addMessage(channel.name, text, true, nullptr, !pagerChannelUsesPublicKey(channel));
   }
 
   void loadHistory(Adafruit_LittleFS* filesystem) {
@@ -45,7 +51,16 @@ public:
   void showList() { view = View::List; }
 
   bool composeTo(const uint8_t* recipientKey) {
-    return beginOutgoing(recipientKey, true);
+    if (!beginOutgoing(OutgoingTarget::Contact)) return false;
+    memcpy(outgoingRecipient, recipientKey, sizeof(outgoingRecipient));
+    return true;
+  }
+
+  bool composeToChannel(int slot, const ChannelDetails& channel) {
+    if (!channel.name[0] || !beginOutgoing(OutgoingTarget::Channel)) return false;
+    outgoingChannelSlot = slot;
+    outgoingChannel = channel;
+    return true;
   }
 
   void showClearConfirmation() {
@@ -141,13 +156,16 @@ private:
   size_t page = 0;
   size_t pages = 1;
   enum class View { List, Message, Actions, ConfirmRemove, ConfirmClear, Replies, ConfirmReply, ReplyResult };
-  enum class Delivery { Failed, MissingContact, Waiting, Confirmed, TimedOut };
+  enum class Delivery { Failed, MissingContact, ChangedChannel, Sent, Waiting, Confirmed, TimedOut };
+  enum class OutgoingTarget { Reply, Contact, Channel };
   View view = View::List;
   Delivery delivery = Delivery::Failed;
   static constexpr size_t replyCount = 3;
   size_t replyIndex = 0;
   uint8_t outgoingRecipient[PUB_KEY_SIZE]{};
-  bool composeFromContact = false;
+  OutgoingTarget outgoingTarget = OutgoingTarget::Reply;
+  int outgoingChannelSlot = -1;
+  ChannelDetails outgoingChannel{};
   uint32_t expectedAck = 0;
   uint32_t replySentAt = 0;
   uint32_t replyTimeout = 0;
@@ -209,7 +227,9 @@ private:
       if (deleteActionSelected) {
         view = View::ConfirmRemove;
       } else {
-        beginOutgoing(opened.recipientKey, false);
+        if (beginOutgoing(OutgoingTarget::Reply)) {
+          memcpy(outgoingRecipient, opened.recipientKey, sizeof(outgoingRecipient));
+        }
       }
     } else {
       return false;
@@ -281,14 +301,13 @@ private:
     return replies[index];
   }
 
-  bool beginOutgoing(const uint8_t* recipientKey, bool fromContact) {
+  bool beginOutgoing(OutgoingTarget target) {
     poll();
     if (delivery == Delivery::Waiting) {
       task->showAlert("Czekam na ACK", 1000);
       return false;
     }
-    memcpy(outgoingRecipient, recipientKey, sizeof(outgoingRecipient));
-    composeFromContact = fromContact;
+    outgoingTarget = target;
     replyIndex = 0;
     view = View::Replies;
     return true;
@@ -297,6 +316,25 @@ private:
   const ContactInfo* findReplyContact() {
     const auto* contact = task->getMesh()->lookupContactByPubKey(outgoingRecipient, sizeof(outgoingRecipient));
     return contact && contact->type == ADV_TYPE_CHAT ? contact : nullptr;
+  }
+
+  bool findOutgoingChannel(ChannelDetails& channel) {
+    return task->getMesh()->getChannel(outgoingChannelSlot, channel) &&
+           channel.name[0] && strcmp(channel.name, outgoingChannel.name) == 0 &&
+           memcmp(channel.channel.secret, outgoingChannel.channel.secret, sizeof(channel.channel.secret)) == 0;
+  }
+
+  void sendChannelMessage() {
+    ChannelDetails channel;
+    if (!findOutgoingChannel(channel)) {
+      delivery = Delivery::ChangedChannel;
+      return;
+    }
+    auto* mesh = task->getMesh();
+    const auto timestamp = mesh->getRTCClock()->getCurrentTimeUnique();
+    const char* text = replyText(replyIndex);
+    delivery = mesh->sendGroupMessage(timestamp, channel.channel, task->getPagerNodeName(), text, strlen(text))
+                 ? Delivery::Sent : Delivery::Failed;
   }
 
   void sendReply() {
@@ -310,14 +348,13 @@ private:
       delivery = status == MSG_SEND_FAILED ? Delivery::Failed : Delivery::Waiting;
       replySentAt = millis();
     }
-    view = View::ReplyResult;
   }
 
   bool handleReplyInput(uint8_t key, bool backwards) {
     switch (view) {
       case View::Replies:
         if (backwards) {
-          if (composeFromContact) task->gotoHomeScreen();
+          if (outgoingTarget != OutgoingTarget::Reply) task->gotoHomeScreen();
           else if (replyIndex > 0) --replyIndex;
           else view = View::Actions;
         } else if (key == KEY_NEXT) {
@@ -330,12 +367,15 @@ private:
         return true;
       case View::ConfirmReply:
         if (backwards) view = View::Replies;
-        else if (key == KEY_ENTER) sendReply();
-        else return false;
+        else if (key == KEY_ENTER) {
+          if (outgoingTarget == OutgoingTarget::Channel) sendChannelMessage();
+          else sendReply();
+          view = View::ReplyResult;
+        } else return false;
         return true;
       case View::ReplyResult:
         if (!backwards) return false;
-        if (composeFromContact) task->gotoHomeScreen();
+        if (outgoingTarget != OutgoingTarget::Reply) task->gotoHomeScreen();
         else view = View::Message;
         return true;
       default:
@@ -356,6 +396,12 @@ private:
   void drawName(U8g2Display& display, const PagerInbox::Entry& entry, int x, int y, int width) {
     char text[sizeof(entry.sender) + 1];
     const char* name = entry.sender[0] ? entry.sender : "?";
+    if (entry.privateChannel) {
+      constexpr int iconAdvance = 10;
+      display.drawXbm(x, y + 1, lock_icon, 8, 8);
+      drawFitText(display, name + (name[0] == '#'), x + iconAdvance, y, width - iconAdvance);
+      return;
+    }
     const char* prefix = entry.channel && name[0] != '#' ? "#" : "";
     snprintf(text, sizeof(text), "%s%s", prefix, name);
 
@@ -418,7 +464,7 @@ private:
   }
 
   void renderReplies(U8g2Display& display) {
-    drawPanelHeader(display, composeFromContact ? "Napisz" : "Szybka odpowiedź");
+    drawPanelHeader(display, outgoingTarget == OutgoingTarget::Reply ? "Szybka odpowiedź" : "Napisz");
     for (size_t i = 0; i < replyCount; ++i) {
       drawActionRow(display, 14 + 13 * int(i), replyText(i), i == replyIndex);
     }
@@ -426,7 +472,11 @@ private:
   }
 
   void renderReplyConfirmation(U8g2Display& display) {
-    drawPanelHeader(display, composeFromContact ? "Wyślij wiadomość" : "Wyślij odpowiedź");
+    if (outgoingTarget == OutgoingTarget::Channel) {
+      renderChannelConfirmation(display);
+      return;
+    }
+    drawPanelHeader(display, outgoingTarget == OutgoingTarget::Reply ? "Wyślij odpowiedź" : "Wyślij wiadomość");
     const auto* contact = findReplyContact();
     if (contact) {
       display.drawPagerText(1, 15, "Do:");
@@ -438,12 +488,28 @@ private:
     drawFooter(display, "Anuluj", contact ? "Przytrzymaj OK" : "");
   }
 
+  void renderChannelConfirmation(U8g2Display& display) {
+    drawPanelHeader(display, "Wyślij na kanał");
+    ChannelDetails channel;
+    if (!findOutgoingChannel(channel)) {
+      display.drawPagerText(1, 24, "Kanał zmieniony");
+      drawFooter(display, "Anuluj", "");
+      return;
+    }
+
+    const int channelLastY = drawPagerChannelLabel(display, channel, 1, 15, 28);
+    display.drawPagerText(1, channelLastY + 13, replyText(replyIndex));
+    drawFooter(display, "Anuluj", "Przytrzymaj OK");
+  }
+
   void renderReplyResult(U8g2Display& display) {
-    drawPanelHeader(display, composeFromContact ? "Wiadomość" : "Odpowiedź");
+    drawPanelHeader(display, outgoingTarget == OutgoingTarget::Reply ? "Odpowiedź" : "Wiadomość");
     const char* status = "";
     switch (delivery) {
       case Delivery::Failed: status = "Błąd wysyłki"; break;
       case Delivery::MissingContact: status = "Brak kontaktu"; break;
+      case Delivery::ChangedChannel: status = "Kanał zmieniony"; break;
+      case Delivery::Sent: status = "Wysłano"; break;
       case Delivery::Waiting: status = "Czekam na ACK"; break;
       case Delivery::Confirmed: status = "Dostarczono"; break;
       case Delivery::TimedOut: status = "Brak ACK"; break;
